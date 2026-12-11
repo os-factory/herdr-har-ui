@@ -13,7 +13,7 @@ A [herdr](https://herdr.dev) layout for [HAR](https://github.com/os-factory/har)
 
 ### Project tree
 
-- Each project is one line: name, path, slots in use, a chat icon that starts the agent in the project itself (no slot), and a **+** that starts a new discussion.
+- Each project is one line: name, path, slots in use, a chat icon that starts the agent in the project itself (no slot), a **+** that starts a new discussion, and, on hover, a **×** that removes the project from the sidebar.
 - Each slot is one line: a status dot, `#id`, work unit, PR number, `↑` unpushed commits, `●` uncommitted changes, `stale`, and the last verify result.
 - Under the slots, the project's Claude Code and Codex conversations that didn't run in a slot: 4 at first, **Load more** for the rest. Click one to resume it.
 - One search box covers projects, slots, work units, branches, PRs, commits and agent prompts. It also finds HAR projects on this machine that you haven't added yet.

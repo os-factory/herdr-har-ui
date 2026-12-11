@@ -66,11 +66,11 @@ export default class Har extends View {
     if (this.view === "tree" || this.view === "free" || this.view === "settings") this.loadAgents(cx);
     if (this.view === "tree") {
       const seed = props()?.repos ?? [];
-      if (!H.repos().length && seed.length) H.setRepos(H.repos(seed));
+      if (!H.reposStored() && seed.length) H.setRepos(H.repos(seed));
       // first run without a seed: start from the harnesses HAR already knows (~/.har/repos.json)
-      if (!H.repos().length) cx.spawn(async (cx) => {
+      if (!H.reposStored()) cx.spawn(async (cx) => {
         const known = await H.knownRepos().catch(() => []);
-        if (known.length && !H.repos().length) { H.setRepos(known.slice(0, 8)); for (const r of H.repos()) this.refresh(cx, r); }
+        if (known.length && !H.reposStored()) { H.setRepos(known.slice(0, 8)); for (const r of H.repos()) this.refresh(cx, r); }
         cx.notify();
       });
       this.busy = new Set();
@@ -156,6 +156,7 @@ export default class Har extends View {
     if (c === "new") return this.newDiscussion(repo, cx);
     if (c === "chat") return repo && this.chatInRepo(repo);
     if (c === "free") return repo && this.freeMerged(repo);
+    if (c === "remove-repo") { const r = H.pendingRemoval(); H.setPendingRemoval(null); return r && H.removeRepo(r); }
     if (c === "settings") return openSettings();
     if (c === "toggle-panel") return toggleHarPanel();
     if (c === "find-tools") return H.resetBins();   // look for har/node/gh again
@@ -373,6 +374,15 @@ export default class Har extends View {
     openOverlay({ mod: "confirm", kind: "dialog", width: 420, props: { title, detail, command: { name: "tab.new", args: { name, folder: repo, argv: H.withPath(argv) } } } });
   }
 
+  /** Asks before taking a project off the sidebar; Confirm runs har.remove-repo (handled by the status bar). */
+  confirmRemoveRepo(r) {
+    H.setPendingRemoval(r);
+    openOverlay({ mod: "confirm", kind: "dialog", width: 420, props: {
+      title: `Remove ${H.base(r)} from the sidebar?`,
+      detail: `${H.tilde(r)} and its slots, worktrees and branches are left alone. To add it back, search for it or use + in the header.`,
+      command: { name: "har.remove-repo", args: {} } } });
+  }
+
   addRepo(dir) {
     if (!dir) return;
     const list = H.repos();
@@ -543,6 +553,8 @@ export default class Har extends View {
           .child(this.button("tools-retry", "Retry", t, () => H.resetBins(), { icon: "refresh" })))))
       .children(q ? [] : this.spaceRows(t))
       .children(groups.flatMap((g) => this.projectGroup(g, cur, sel, compact, showFree, q, t)))
+      .when(!q && !mine.length, (e) => e.child(div().px(8).py(6).text_size(11.5).text_color(t.dim)
+        .child("No projects. Add one with + above, or search to find HAR projects on this machine.")))
       .when(Boolean(q) && !groups.length && !others.length, (e) => e.child(div().px(8).py(6).text_size(11.5).text_color(t.dim)
         .child(this.found ? "Nothing matches." : "Searching this machine…")))
       .when(others.length > 0, (e) => e.child(div().px(8).pt(10).pb(4).text_size(10).font_semibold().text_color(t.dim).child("OTHER HARNESSES ON THIS MACHINE"))
@@ -626,7 +638,15 @@ export default class Har extends View {
       .child(div().id(`pg-new-${r}`).size(22).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
         .hover((s) => s.bg(t.hover)).tooltip(`New discussion in ${H.base(r)} (${H.agentChoice()})`)
         .on_click((_e, cx) => { cx.stop_propagation(); H.selectRepo(r); this.newDiscussion(r, cx); })
-        .child(this.icon("plus", t.muted, 13)));
+        .child(this.icon("plus", t.muted, 13)))
+      // hover-only ×, like OPEN SPACES; a fixed-width spacer otherwise so the row doesn't shift
+      .on_hover((on, cx) => { if (on) this.hoverRepo = r; else if (this.hoverRepo === r) this.hoverRepo = null; cx.notify(); })
+      .child(this.hoverRepo === r
+        ? div().id(`pg-x-${r}`).size(22).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
+            .hover((e) => e.bg(t.ansi1 + "33")).tooltip(`Remove ${H.base(r)} from the sidebar\nIts folder, slots and worktrees are left alone; search finds it again`)
+            .on_click((_e, cx) => { cx.stop_propagation(); this.hoverRepo = null; this.confirmRemoveRepo(r); cx.notify(); })
+            .child(this.icon("x", t.muted, 12))
+        : div().w(22).flex_none());
     if (!open) { delete this.convShown[r]; return [head]; }
     if (!snap) return [head, div().pl(30).py(3).text_size(11).text_color(t.dim).child("reading…")];
     const shown = slots.filter((s) => s.active);
