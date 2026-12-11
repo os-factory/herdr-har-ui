@@ -47,6 +47,7 @@ This guide covers every part of the HAR layout for herdr: what each panel shows,
 - **5/5:** active slots out of total slots.
 - **💬:** [chat in the project without a slot](#chatting-without-a-slot).
 - **+:** [starts a new discussion](#starting-a-new-discussion) in this project.
+- **×** (on hover): removes the project from the sidebar, after you confirm. Its folder, slots and worktrees are left alone. To add it back, search for it and click it under **OTHER HARNESSES ON THIS MACHINE**, or use **+** in the header. A removed project stays removed after a restart, even if it's the last one.
 
 Clicking the row selects the project, and the right panel shows its overview.
 
