@@ -13,18 +13,21 @@ A [herdr](https://herdr.dev) layout for [HAR](https://github.com/os-factory/har)
 
 ### Project tree
 
-- Each project is one line: name, path, slots in use, a chat icon that starts the agent in the project itself (no slot), a **+** that starts a new discussion, and, on hover, a **×** that removes the project from the sidebar.
+- Each project is one line: name, path, slots in use, a chat icon that starts the agent in the project itself (no slot), and, on hover, a **×** that removes the project from the sidebar.
 - Each slot is one line: a status dot, `#id`, work unit, PR number, `↑` unpushed commits, `●` uncommitted changes, `stale`, and the last verify result.
-- Under the slots, the project's Claude Code and Codex conversations that didn't run in a slot: 4 at first, **Load more** for the rest. Click one to resume it.
+- Under the slots, the **new slot** bar names the next available slot; its **+** starts a new discussion in it. In detailed view, or with the next slot hidden in Settings, the **+** is on the project line instead.
+- Below that, the project's Claude Code and Codex conversations that didn't run in a slot: 4 at first, **Load more** for the rest. Click one to resume it.
 - One search box covers projects, slots, work units, branches, PRs, commits and agent prompts. It also finds HAR projects on this machine that you haven't added yet.
 - The right panel switches between **Mission Control** (the HAR panel), **Files** and **Changes** with the buttons at the right of the tab row. Click the active button to hide it. Gaps between panes are off by default (Settings → Spacing).
 - A header button switches to detailed cards, which show the branch, ahead/behind, PR state and a strip with one cell per verification stage.
 
 ### New discussion
 
-**+** launches the project's first free slot, then starts your agent CLI (Claude Code or Codex) inside the new worktree.
+**+** opens a dialog for the work unit, title and first message, with the next available slot picked, then launches it and starts your agent CLI (Claude Code or Codex) inside the new worktree. The next available slot is the first one after the slot launched last, starting again from 1 after the highest, that is free, isn't already being launched, and whose ports nothing else holds. Settings → New discussion → Quick skips the dialog.
 
-When every slot is taken, a dialog ranks the slots from safest to free to riskiest. Each slot shows PR state, push state, uncommitted changes, last verify, open agents, cost and last commit. You choose to free it with **Teardown** or **Complete**.
+How many slots a project can have is the harness's `agentSlots.max` (`.har/stages.json`). Set it well above what you run at once and you never hit it; each free slot adds about 50 ms to a status read.
+
+When the harness has no slot left, a dialog ranks the slots from safest to free to riskiest. Each slot shows PR state, push state, uncommitted changes, last verify, open agents, cost and last commit. You choose to free it with **Teardown** or **Complete**.
 
 ![Slot chooser when every slot is taken](docs/screenshots/free-slot-popup.png)
 

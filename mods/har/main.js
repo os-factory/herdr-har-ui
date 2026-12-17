@@ -129,8 +129,10 @@ export default class Har extends View {
     }
     if (this.view === "free") {
       const p = props();
+      this.refresh(cx, p.repo);
       const snap = H.snapshot(p.repo);
-      const ranked = (snap?.slots ?? []).map((s) => ({ s, f: H.slotFacts(snap, s) }))
+      const next = H.nextSlot(p.repo, snap);
+      const ranked = (snap?.slots ?? []).filter((s) => s.active || s.id === next?.id).map((s) => ({ s, f: H.slotFacts(snap, s) }))
         .sort((a, b) => rank(a.f.verdict) - rank(b.f.verdict) || new Date(a.s.lastRunAt ?? a.s.since ?? 0) - new Date(b.s.lastRunAt ?? b.s.since ?? 0));
       this.pick = ranked.find((x) => x.f.verdict !== "keep")?.s.id ?? null;
       this.freeMode = "teardown";
@@ -231,6 +233,7 @@ export default class Har extends View {
       // claude / codex take the first message as their prompt argument
       argv: H.withPath(["bash", H.launchScript(), repo, String(id), free, work, title, "--", ...agent.run, ...(message ? [message] : [])]),
     });
+    H.holdSlot(repo, id);
     H.selectSlot(id);
   }
 
@@ -244,13 +247,18 @@ export default class Har extends View {
     else run("space.new", { name: H.chatLabel(repo), folder: repo, argv });
   }
 
-  /** New discussion: first free slot, or ask which one to free. */
+  /** New discussion: the dialog with the next available slot picked; Settings → New discussion → Quick launches it right away. */
   newDiscussion(repo, cx) {
-    const snap = repo ? H.snapshot(repo) : null;
-    if (!snap) return;
-    const free = snap.slots.find((s) => !s.active);
-    if (free && H.setting("newMode") === "quick") return this.launchWithAgent(repo, free.id);
-    openOverlay({ mod: "har", kind: "dialog", width: 640, height: 0.82, props: { view: "free", repo } });
+    if (!repo || this.picking) return;
+    const choose = () => openOverlay({ mod: "har", kind: "dialog", width: 640, height: 0.82, props: { view: "free", repo } });
+    if (H.setting("newMode") !== "quick") return choose();
+    this.picking = true;   // one click, one slot: a double click doesn't launch two
+    cx.spawn(async (cx) => {
+      try {
+        const next = await H.readNextSlot(repo);
+        if (next) this.launchWithAgent(repo, next.id); else choose();
+      } catch { choose(); } finally { this.picking = false; cx.notify(); }
+    });
   }
 
   verify(repo, slot, full) {
@@ -613,6 +621,8 @@ export default class Har extends View {
   projectGroup({ r, snap, slots }, cur, sel, compact, showFree, q, t) {
     const open = q ? true : H.expanded(r);
     const isCur = r === cur;
+    // the "new slot" bar starts new discussions; the header only gets a + when that bar is never drawn
+    const freeBar = compact && showFree;
     const all = snap?.slots ?? [];
     const active = all.filter((s) => s.active);
     const dirs = active.map((s) => s.workDir);
@@ -630,15 +640,15 @@ export default class Har extends View {
       .child(h_flex().flex_1().min_w(0).gap(6).items_center()
         .child(div().flex_none().text_size(12.5).font_semibold().text_color(isCur ? t.foreground : t.muted).child(H.base(r)))
         .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(H.tilde(r).replace(/\/[^/]+$/, ""))))
-      .child(div().flex_none().text_size(10.5).text_color(active.length ? t.muted : t.dim).child(snap ? `${active.length}/${all.length}` : ""))
+      .child(div().flex_none().text_size(10.5).text_color(active.length ? t.muted : t.dim).child(active.length ? String(active.length) : ""))
       .child(div().id(`pg-chat-${r}`).size(22).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
         .hover((s) => s.bg(t.hover)).tooltip(`Chat in ${H.base(r)} without a slot (${H.agentChoice()} in ${H.tilde(r)})`)
         .on_click((_e, cx) => { cx.stop_propagation(); H.selectRepo(r); this.chatInRepo(r); })
         .child(this.icon("message", t.muted, 13)))
-      .child(div().id(`pg-new-${r}`).size(22).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
+      .when(!freeBar, (e) => e.child(div().id(`pg-new-${r}`).size(22).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
         .hover((s) => s.bg(t.hover)).tooltip(`New discussion in ${H.base(r)} (${H.agentChoice()})`)
         .on_click((_e, cx) => { cx.stop_propagation(); H.selectRepo(r); this.newDiscussion(r, cx); })
-        .child(this.icon("plus", t.muted, 13)))
+        .child(this.icon("plus", t.muted, 13))))
       // hover-only ×, like OPEN SPACES; a fixed-width spacer otherwise so the row doesn't shift
       .on_hover((on, cx) => { if (on) this.hoverRepo = r; else if (this.hoverRepo === r) this.hoverRepo = null; cx.notify(); })
       .child(this.hoverRepo === r
@@ -650,15 +660,16 @@ export default class Har extends View {
     if (!open) { delete this.convShown[r]; return [head]; }
     if (!snap) return [head, div().pl(30).py(3).text_size(11).text_color(t.dim).child("reading…")];
     const shown = slots.filter((s) => s.active);
-    const free = all.filter((s) => !s.active);
+    const next = H.nextSlot(r, snap);
     const rows = shown.map((s) => compact ? this.slotRow(r, snap, s, isCur && s.id === sel, t) : div().pl(14).child(this.slotCard(r, snap, s, isCur && s.id === sel, t)));
-    if (showFree && !q && free.length) {
-      rows.push(compact
-        ? h_flex().id(`pg-free-${r}`).pl(30).pr(6).h(24).gap(6).items_center().rounded(6).cursor_pointer().hover((e) => e.bg(t.hover))
-            .tooltip(`Launch slot ${free[0].id} and start ${H.agentChoice()}`).on_click(() => { H.selectRepo(r); this.launchWithAgent(r, free[0].id); })
-            .child(this.dot(t.border, 6)).child(div().text_size(11).text_color(t.dim).child(`${free.length} free · ${free.map((s) => `#${s.id}`).join(" ")}`))
-            .child(div().flex_1()).child(this.icon("play", t.dim, 11))
-        : div().pl(14).children(free.map((s) => this.slotCard(r, snap, s, false, t))));
+    if (freeBar && all.length) {
+      rows.push(h_flex().id(`pg-free-${r}`).pl(30).pr(6).h(24).gap(6).items_center().rounded(6).cursor_pointer().hover((e) => e.bg(t.hover))
+        .tooltip(`New discussion in ${H.base(r)} (${H.agentChoice()})`).on_click((_e, cx) => { H.selectRepo(r); this.newDiscussion(r, cx); })
+        .child(this.dot(t.border, 6)).child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
+          .child(next ? `new slot · #${next.id}` : "no slot left: pick one to free"))
+        .child(this.icon("plus", t.muted, 13)));
+    } else if (showFree && !compact && !q && next) {
+      rows.push(div().pl(14).child(this.slotCard(r, snap, next, false, t)));
     }
     rows.push(...this.conversationRows(r, q, t));
     if (snap.error && !H.toolsInfo()?.error) rows.unshift(div().pl(30).text_size(10.5).text_color(t.ansi1).truncate().child(snap.error));
@@ -807,12 +818,12 @@ export default class Har extends View {
         seg("sv", [["compact", "Compact"], ["detailed", "Detailed"]], H.setting("slotView"), (k) => H.setSetting("slotView", k))))
       .child(row("Agent CLI", cur ? `New slots run: ${cur.run.join(" ")}` : "Installed coding agents found by herdr.",
         seg("ag", agents.map((a) => [a.key, a.key]), H.agentChoice(), (k) => H.setAgentChoice(k))))
-      .child(row("Free slots", "Show free slots under each project.",
+      .child(row("Next slot", "Show the next available slot under each project.",
         seg("sf", [["on", "Show"], ["off", "Hide"]], H.setting("showFree") ? "on" : "off", (k) => H.setSetting("showFree", k === "on"))))
       .child(row("Spacing", "Gaps and corners around terminals and the right panel.",
         seg("sp", [["none", "None"], ["compact", "Compact"], ["comfortable", "Comfortable"]], H.setting("spacing"),
           (k) => { H.setSetting("spacing", k); H.applySpacing().catch(() => {}); })))
-      .child(row("New discussion", "Ask: a dialog for work unit, title and first message (Enter starts). Quick: launch the first free slot right away.",
+      .child(row("New discussion", "Ask: + opens a dialog for work unit, title and first message, with the next available slot picked (Enter starts). Quick: launch that slot right away.",
         seg("nm", [["ask", "Ask"], ["quick", "Quick"]], H.setting("newMode"), (k) => H.setSetting("newMode", k))))
       .child(row("Slot click", "Resume: clicking a slot with no agent running resumes its most recent Claude Code or Codex conversation in its worktree. Select: only shows the slot.",
         seg("sc", [["resume", "Resume"], ["select", "Select"]], H.setting("slotClick"), (k) => H.setSetting("slotClick", k))))
@@ -935,9 +946,10 @@ export default class Har extends View {
   renderFree(t, cx) {
     const p = props() ?? {};
     const repo = p.repo, snap = H.snapshot(repo);
-    const rows = (snap?.slots ?? []).map((s) => ({ s, f: H.slotFacts(snap, s) }))
+    const next = H.nextSlot(repo, snap);
+    const rows = (snap?.slots ?? []).filter((s) => s.active || s.id === next?.id).map((s) => ({ s, f: H.slotFacts(snap, s) }))
       .sort((a, b) => rank(a.f.verdict) - rank(b.f.verdict) || a.s.id - b.s.id);
-    const picked = rows.find((x) => x.s.id === this.pick) ?? null;
+    const picked = rows.find((x) => x.s.id === this.pick) ?? rows.find((x) => x.s.id === next?.id) ?? null;
     const close = () => closeOverlay(p.overlay);
     const go = () => {
       if (!picked) return;
@@ -948,7 +960,7 @@ export default class Har extends View {
     };
     this.submitFree = go;
 
-    const slotRow = (x) => this.slotChoice(snap, x, x.s.id === this.pick, t, (cx) => { this.pick = x.s.id; this.armed = false; cx.notify(); });
+    const slotRow = (x) => this.slotChoice(snap, x, x === picked, t, (cx) => { this.pick = x.s.id; this.armed = false; cx.notify(); });
     const mode = (key, label, hint) => this.freeModeRow(key, label, hint, t);
 
     const keep = picked?.f.verdict === "keep";
@@ -962,7 +974,7 @@ export default class Har extends View {
         .child(h_flex().items_center().gap(8)
           .child(div().flex_1().text_size(15).font_semibold().child(anyFree ? `New discussion · ${H.base(repo)}` : `New discussion · all ${rows.length} slots of ${H.base(repo)} are taken`))
           .child(div().text_size(11).text_color(t.dim).child("Esc")))
-        .child(div().text_size(11.5).text_color(t.muted).child(anyFree ? "Pick a free slot, or one to free. Slots are ranked from safest to free: merged or empty work first, unpushed or uncommitted work last."
+        .child(div().text_size(11.5).text_color(t.muted).child(anyFree ? "Launch the next slot, or pick one to free. Slots are ranked from safest to free: merged or empty work first, unpushed or uncommitted work last."
           : "Pick the slot to free for the new discussion. Slots are ranked from safest to free: merged or empty work first, unpushed or uncommitted work last.")))
       .when(Boolean(this.workIn), (e) => e.child(v_flex().flex_none().px(18).pb(10).gap(6)
         .child(h_flex().gap(6)
@@ -1027,7 +1039,7 @@ export default class Har extends View {
         .child(this.icon("har", t.accent, 15)).child(div().font_semibold().child(H.base(repo)))
         .child(this.chip(snap.profile ?? "?", t.muted, t)).child(div().flex_1())
         .child(this.button("mc", "Mission Control", t, () => H.openMissionControl(repo, null), { icon: "external" })),
-      div().px(14).pt(10).text_size(11.5).text_color(t.dim).child(`${H.tilde(repo)} · ${active.length}/${snap.slots.length} slots in use`),
+      div().px(14).pt(10).text_size(11.5).text_color(t.dim).child(`${H.tilde(repo)} · ${active.length} slot${active.length === 1 ? "" : "s"} in use`),
       (() => {
         const fr = H.freeable(snap);
         return h_flex().px(14).pt(10).gap(6).flex_wrap()
@@ -1525,7 +1537,7 @@ export default class Har extends View {
     const space = H.spaceIndex().all.find((s) => s.active);
     return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.5).text_color(t.muted)
       .child(item("har", repo ? `${H.base(repo)} · ${snap?.profile ?? "…"}` : "no harness", t.accent))
-      .child(item("layers", `${active.length}/${slots.length} slots`))
+      .child(item("layers", `${active.length} slot${active.length === 1 ? "" : "s"}`))
       .child(item("terminal", `${working} working`, working ? t.working : undefined))
       .when(blocked > 0, (e) => e.child(item("terminal", `${blocked} need you`, t.blocked)))
       .when(failing > 0, (e) => e.child(item("fail", `${failing} failing verify`, t.ansi1)))

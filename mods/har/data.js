@@ -77,6 +77,58 @@ export const pendingRemoval = () => shared("har.removing") ?? null;
 export const setPendingRemoval = (r) => setShared("har.removing", r);
 export const tick = () => shared(KEY.tick) ?? 0;
 
+// ---- next slot ----------------------------------------------------------------
+// `har env status` shows a slot as active only once its launch is done, which takes minutes. Until then a launch
+// started here holds its slot, so a second + takes the next one. A launch that failed lets go after LAUNCH_HOLD.
+const LAUNCH_HOLD = 10 * 60 * 1000;
+const launching = () => shared("har.launching") ?? {};
+export function holdSlot(repo, id) {
+  setShared("har.launching", { ...launching(), [repo]: { ...launching()[repo], [id]: Date.now() } });
+  setShared("har.lastSlot", { ...(shared("har.lastSlot") ?? {}), [repo]: { id, at: Date.now() } });
+}
+function releaseHolds(repo, slots) {
+  const held = launching()[repo];
+  if (!held) return;
+  const left = Object.fromEntries(Object.entries(held).filter(([id, at]) => Date.now() - at < LAUNCH_HOLD && !slots.some((s) => s.active && String(s.id) === id)));
+  if (Object.keys(left).length !== Object.keys(held).length) setShared("har.launching", { ...launching(), [repo]: left });
+}
+/** The slot launched last: from this panel (remembered after it is freed) or, when newer, from anywhere else. */
+function lastLaunched(repo, slots) {
+  const own = (shared("har.lastSlot") ?? {})[repo];
+  return slots.filter((s) => s.active && s.since).map((s) => ({ id: s.id, at: Date.parse(s.since) }))
+    .reduce((a, b) => (b.at > a.at ? b : a), own ?? { id: 0, at: 0 }).id;
+}
+/** The slot a new discussion takes: the first one after the slot launched last, back to the lowest after the highest,
+ *  that is free, not being launched, and whose ports nothing holds. */
+export function nextSlot(repo, snap = snapshot(repo)) {
+  const held = launching()[repo] ?? {};
+  const slots = snap?.slots ?? [], last = lastLaunched(repo, slots);
+  return [...slots.filter((s) => s.id > last), ...slots.filter((s) => s.id <= last)].find((s) => !s.active && !s.portsTaken && !(Date.now() - (held[s.id] ?? 0) < LAUNCH_HOLD)) ?? null;
+}
+
+/** Every local TCP port something listens on; empty when lsof is missing. */
+async function listeningPorts() {
+  const r = await exec("sh", ["-c", 'PATH="$PATH:/usr/sbin:/sbin"; lsof -nP -iTCP -sTCP:LISTEN -Fn'], { timeout: 10000 }).catch(() => null);
+  return new Set([...(r?.stdout ?? "").matchAll(/^n.*:(\d+)$/gm)].map((m) => Number(m[1])));
+}
+/** Marks the free slots whose port lanes (harness.env: base + id * step) are partly held by another program. */
+function markTakenPorts(slots, harnessEnv, ports) {
+  const num = (k) => { const m = new RegExp(`^(?:export )?${k}=["']?(\\d+)`, "m").exec(harnessEnv ?? ""); return m ? Number(m[1]) : null; };
+  const step = num("HARNESS_PORT_STEP") ?? 10;
+  const bases = [num("HARNESS_FE_BASE_PORT"), num("HARNESS_API_BASE_PORT")].filter((b) => b != null);
+  const taken = (id) => bases.some((b) => Array.from({ length: step }, (_, i) => b + id * step + i).some((p) => ports.has(p)));
+  return slots.map((s) => (s.active ? s : { ...s, portsTaken: taken(s.id) }));
+}
+/** nextSlot() from a fresh status: the stored snapshot of a project you aren't looking at can be 30 s old. */
+export async function readNextSlot(repo) {
+  const [status, harnessEnv, ports] = await Promise.all([
+    har(["env", "status", "--json", "--repo", repo], { cwd: repo }),
+    readTextFile(`${repo}/.har/harness.env`).catch(() => null),
+    listeningPorts(),
+  ]);
+  return nextSlot(repo, { slots: markTakenPorts((JSON.parse(status.stdout).slots ?? []).map(trimSlot), harnessEnv, ports) });
+}
+
 // ---- fetching -----------------------------------------------------------------
 function trimRun(r) {
   const v = r.result?.data?.verification;
@@ -350,18 +402,20 @@ async function lines(repo) {
 export async function load(repo) {
   const out = { at: Date.now(), error: null, slots: [], runs: [], stages: [], profile: null, remote: null,
     git: {}, workUnits: [], prs: null, usage: { error: "loading" }, lines: [] };
-  const [status, runs, stagesText, prs, use, lns] = await Promise.all([
+  const [status, runs, stagesText, prs, use, lns, harnessEnv, ports] = await Promise.all([
     har(["env", "status", "--json", "--repo", repo], { cwd: repo }),
     har(["env", "runs", "list", "--json", "--limit", "80", "--repo", repo], { cwd: repo }),
     readTextFile(`${repo}/.har/stages.json`).catch(() => null),
     pullRequests(repo).catch(() => null),
     usage(repo),
     lines(repo),
+    readTextFile(`${repo}/.har/harness.env`).catch(() => null),
+    listeningPorts(),
   ]);
   out.prs = prs; out.usage = use; out.lines = Array.isArray(lns) ? lns : [];
   try {
     const d = JSON.parse(status.stdout);
-    out.slots = (d.slots ?? []).map(trimSlot);
+    out.slots = markTakenPorts((d.slots ?? []).map(trimSlot), harnessEnv, ports);
     out.profile = d.profile ?? null; out.remote = d.gitRemote ?? null;
   } catch { out.error = (status.stderr || status.stdout || "har env status failed").trim().split("\n").slice(-3).join("\n"); }
   try { out.runs = (JSON.parse(runs.stdout).runs ?? []).map(trimRun); } catch { /* runs are optional */ }
@@ -379,6 +433,7 @@ export function store(repo, data) {
   const all = { ...(shared(KEY.snap) ?? {}) };
   all[repo] = data;
   setShared(KEY.snap, all);
+  releaseHolds(repo, data.slots ?? []);
 }
 
 // ---- herdr <-> HAR joins ------------------------------------------------------

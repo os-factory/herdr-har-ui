@@ -82,7 +82,7 @@ Under a project's slots, **CONVERSATIONS** lists the Claude Code and Codex conve
 
 Hover a row for the full work unit, PR, branch and its freeing verdict. Click a row to select the slot, and to switch to its herdr space if one is open.
 
-Free slots fold into one line, `3 free · #3 #4 #5`. Clicking it launches the first one with your agent.
+Under the slots, one line names the next available slot, `new slot · #5`. Clicking it starts a new discussion in that slot.
 
 ### Detailed cards
 
@@ -123,9 +123,11 @@ The **+** on a project row (or **New discussion** in the overview, or `har.new`)
 
 - **Work unit id** and **title** (optional) are passed to `har env launch --work-id … --work-title …`. The work unit names the herdr space (`har-project#3 · FE-2071`) and is what Mission Control and the portal attribute cost to. It can only be set at launch: HAR has no command yet to bind a work unit to a slot that's already running.
 - **First message** (optional) is handed to the agent as its first prompt (`claude "…"`, `codex "…"`).
-- The first free slot is selected; any slot can be picked instead, including one to free. **Enter** starts.
+- The next available slot is selected: the first one after the slot launched last, starting again from 1 after the highest, that is free, isn't already being launched, and whose ports nothing else holds. A slot in use can be picked instead, to free it. **Enter** starts.
 
-Set **Settings → New discussion → Quick** to skip the dialog and launch the first free slot straight away.
+Set **Settings → New discussion → Quick** to skip the dialog and launch that slot straight away.
+
+The harness sets how many slots there can be (`agentSlots.max` in `.har/stages.json`). Set it well above what you run at once; each free slot adds about 50 ms to a status read.
 
 The **+** on a project row, or the key command `har.new`:
 
@@ -297,9 +299,9 @@ Open them with the gear in the tree header (**HAR settings**), or `har.settings`
 |---|---|
 | Slot view | **Compact** (one line per slot) or **Detailed** (cards) |
 | Agent CLI | Any installed agent herdr knows, e.g. `claude`, `codex`. Used by new discussions, Launch and Start agent, and shown next to "HAR" in the header. |
-| Free slots | Show or hide free slots under each project |
+| Next slot | Show or hide the next available slot under each project |
 | Spacing | **None** (the default: terminals and panels edge to edge, separated by 1px lines), **Compact** (4px gaps, small corners) or **Comfortable** (8px gaps, rounded corners). Changing it rewrites the spacing values in `~/.config/herdr-app/layouts/har.json`, and herdr applies it immediately. |
-| New discussion | **Ask** (default): the dialog with work unit, title and first message. **Quick**: launch the first free slot right away. |
+| New discussion | **Ask** (default): the dialog with work unit, title and first message. **Quick**: launch the next available slot right away. |
 | Slot click | **Resume** (default): clicking a slot with no agent running resumes its most recent conversation. **Select**: clicking only selects it. |
 | Names | **On** (default): herdr spaces are renamed `har-project#2 · work-unit` and their unnamed tabs `#2 · work-unit`. A space you named yourself is left alone. |
 | Links | **herdr browser** (the default when [herdr-web-browser](https://github.com/MattJColes/herdr-web-browser) is installed): preview, PR and Mission Control links open in a browser pane beside the focused one. **System browser** opens them as before. |
