@@ -16,6 +16,7 @@ import { layoutLanes } from "./lanes.js";
 const ICON = (n) => `mods/har/icons/${n}.svg`;
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const POLL_MS = 10000;
+const REFRESH_MAX = 90000;   // a refresh running longer is given up on, so one that hangs does not freeze its project
 const SPACES_KEY = "__open-spaces__";   // its open/closed state lives with the projects' (har.expanded)
 const mono = () => settings().font_family ?? "JetBrains Mono";   // the terminal font
 const ROW = 24, LANE = 12, LANE_PAD = 6;   // the worktree graph: row height, lane width, left padding
@@ -73,7 +74,7 @@ export default class Har extends View {
         if (known.length && !H.reposStored()) { H.setRepos(known.slice(0, 8)); for (const r of H.repos()) this.refresh(cx, r); }
         cx.notify();
       });
-      this.busy = new Set();
+      this.busy = new Map();     // repo → when its running refresh started
       this.query = "";
       this.found = null;
       this.search = InputState.new({ placeholder: "Search repo, work unit, slot, PR, prompt…" });
@@ -172,13 +173,19 @@ export default class Har extends View {
 
   // ---- data ----------------------------------------------------------------
   refresh(cx, repo = H.currentRepo()) {
-    if (!repo || this.busy?.has(repo)) return;
-    this.busy?.add(repo);
+    const started = Date.now();
+    if (!repo || started - (this.busy?.get(repo) ?? 0) < REFRESH_MAX) return;
+    this.busy?.set(repo, started);
+    const current = () => !this.busy || this.busy.get(repo) === started;
     if (repo === H.currentRepo()) { this.loadedTick = H.tick(); this.loadedRepo = repo; }
     cx.spawn(async (cx) => {
-      try { H.store(repo, await H.load(repo)); if (this.view === "tree") H.syncNames(repo, H.snapshot(repo)); }
-      catch (e) { H.store(repo, { ...(H.snapshot(repo) ?? { slots: [], runs: [], stages: [] }), at: Date.now(), error: String(e) }); }
-      finally { this.busy?.delete(repo); cx.notify(); }
+      try {
+        const data = await H.load(repo);
+        if (!current()) return;
+        H.store(repo, data);
+        if (this.view === "tree") H.syncNames(repo, H.snapshot(repo));
+      } catch (e) { if (current()) H.store(repo, { ...(H.snapshot(repo) ?? { slots: [], runs: [], stages: [] }), at: Date.now(), error: String(e) }); }
+      finally { if (current()) this.busy?.delete(repo); cx.notify(); }
     });
   }
 

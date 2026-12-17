@@ -358,11 +358,16 @@ async function pullRequests(repo) {
 }
 
 // OTel usage lives in Mission Control (it ingests the agents' OTel exports and attributes them to slots).
+/** GET from Mission Control. curl, because herdr's fetch has no time limit and a lost answer would never end. */
+async function mcGet(path) {
+  const r = await exec("curl", ["-sS", "--noproxy", "*", "--max-time", "5", `${MC_URL}${path}`], { timeout: 8000 });
+  if (r.code !== 0) throw new Error(r.stderr || `Mission Control: curl exited ${r.code}`);
+  return JSON.parse(r.stdout);
+}
 let mcRepos = { at: 0, list: [] };
 async function mcRepoId(repo) {
   if (Date.now() - mcRepos.at > 60000) {
-    const r = await fetch(`${MC_URL}/api/repos`);
-    const body = await r.json();
+    const body = await mcGet("/api/repos");
     mcRepos = { at: Date.now(), list: Array.isArray(body) ? body : body.repos ?? [] };
   }
   return mcRepos.list.find((x) => x.path === repo || x.harnessRoot === repo)?.id ?? null;
@@ -383,7 +388,7 @@ async function usage(repo) {
   try {
     const id = await mcRepoId(repo);
     if (!id) return { error: "not in Mission Control" };
-    const body = await (await fetch(`${MC_URL}/api/repos/${id}/usage`)).json();
+    const body = await mcGet(`/api/repos/${id}/usage`);
     const rows = (body.usage ?? []).map((u) => ({
       slot: u.agentId ?? null, workDir: u.workDir ?? null, work: u.workUnitId ?? null, attempt: u.attemptId ?? null, tool: u.agentTool,
       costUsd: u.costUsd, tokensTotal: u.tokensTotal, tokensInput: u.tokensInput, tokensOutput: u.tokensOutput,
@@ -636,8 +641,7 @@ export async function applySpacing() {
 /** Finds this harness in Mission Control and opens the slot page (or MC's home). */
 export async function openMissionControl(repo, slotId) {
   try {
-    const r = await fetch(`${MC_URL}/api/repos`);
-    const body = await r.json();
+    const body = await mcGet("/api/repos");
     const list = Array.isArray(body) ? body : body.repos ?? body.repositories ?? [];
     const hit = list.find((x) => x.path === repo || x.harnessRoot === repo || x.repoPath === repo);
     if (hit) return openUrl(`${MC_URL}/repos/${hit.id}${slotId != null ? `/slots/${slotId}` : ""}`);
