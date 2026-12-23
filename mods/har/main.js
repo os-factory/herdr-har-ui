@@ -16,6 +16,7 @@ import { layoutLanes } from "./lanes.js";
 const ICON = (n) => `mods/har/icons/${n}.svg`;
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const POLL_MS = 10000;
+const SESSIONS_MS = 15000;
 const SPACES_KEY = "__open-spaces__";   // its open/closed state lives with the projects' (har.expanded)
 const mono = () => settings().font_family ?? "JetBrains Mono";   // the terminal font
 const ROW = 24, LANE = 12, LANE_PAD = 6;   // the worktree graph: row height, lane width, left padding
@@ -56,6 +57,9 @@ export default class Har extends View {
       for (const r of H.repos()) this.refresh(cx, r);
       cx.timer.every(POLL_MS, (cx) => this.refresh(cx, H.currentRepo()));
       cx.timer.every(30000, (cx) => { for (const r of H.repos()) if (r !== H.currentRepo()) this.refresh(cx, r); });
+      // which conversation runs in which terminal, to resume the ones a restart takes away
+      cx.timer.after(3000, (cx) => this.scanSessions(cx));
+      cx.timer.every(SESSIONS_MS, (cx) => this.scanSessions(cx));
     }
     if (this.view === "status") {
       // herdr hands each "har.<command>" to every copy waiting on nextCommand(), so exactly one
@@ -131,6 +135,8 @@ export default class Har extends View {
     if (c === "chat") return repo && this.chatInRepo(repo);
     if (c === "free") return repo && this.freeMerged(repo);
     if (c === "settings") return openSettings();
+    if (c === "restore") return this.restoreLost(cx);
+    if (c === "restore-dismiss") return H.dismissRestore();
     if (c === "toggle-panel") return run("layout.toggle", { id: "har-panel" });
     if (c === "find-tools") return H.resetBins();   // look for har/node/gh again
     if (c === "toggle-view") return H.setSetting("slotView", H.setting("slotView") === "compact" ? "detailed" : "compact");
@@ -150,6 +156,30 @@ export default class Har extends View {
       try { H.store(repo, await H.load(repo)); if (this.view === "tree") H.syncNames(repo, H.snapshot(repo)); }
       catch (e) { H.store(repo, { ...(H.snapshot(repo) ?? { slots: [], runs: [], stages: [] }), at: Date.now(), error: String(e) }); }
       finally { this.busy?.delete(repo); cx.notify(); }
+    });
+  }
+
+  /** Records each terminal's conversation; the ones just lost with their terminal are resumed or offered
+   *  (Settings → After a restart). */
+  scanSessions(cx) {
+    cx.spawn(async (cx) => {
+      const lost = await H.scanSessions();
+      if (!lost.length) return;
+      if (H.setting("restore") === "auto") return this.restoreLost(cx, lost);
+      const n = lost.length;
+      notify({ title: `${n} conversation${n > 1 ? "s were" : " was"} interrupted`, level: "info", timeout: 30000,
+        body: `${n > 1 ? "Their terminals were" : "Its terminal was"} lost in a restart. Click to resume ${n > 1 ? "them" : "it"} in place.`,
+        action: { name: "har.restore" } });
+      cx.notify();
+    });
+  }
+
+  restoreLost(cx, list) {
+    cx.spawn(async (cx) => {
+      const { done, left } = await H.resumeLost(list);
+      if (done || left) notify({ title: done ? `Resumed ${done} conversation${done > 1 ? "s" : ""}` : "Nothing resumed", level: left ? "warning" : "success", timeout: 6000,
+        ...(left ? { body: `${left} left: ${left > 1 ? "their terminals are" : "its terminal is"} running something else. Quit it, then resume from the sidebar.` } : {}) });
+      cx.notify();
     });
   }
 
@@ -475,6 +505,7 @@ export default class Har extends View {
         .child(h_flex().gap(6)
           .child(this.button("tools-settings", "Set har path…", t, () => openSettings(), { icon: "settings" }))
           .child(this.button("tools-retry", "Retry", t, () => H.resetBins(), { icon: "refresh" })))))
+      .children(q ? [] : this.restoreRows(t))
       .children(q ? [] : this.spaceRows(t))
       .children(groups.flatMap((g) => this.projectGroup(g, cur, sel, compact, showFree, q, t)))
       .when(Boolean(q) && !groups.length && !others.length, (e) => e.child(div().px(8).py(6).text_size(11.5).text_color(t.dim)
@@ -490,6 +521,24 @@ export default class Har extends View {
 
     return v_flex().id("har-tree").size_full().min_h(0).bg(t.chrome).text_color(t.foreground).text_size(12.5)
       .child(header).child(this.scroller("har-tree-list", body, t));
+  }
+
+  /** Conversations whose terminal was lost in a restart (herdr brought it back as a shell): resume them in
+   *  place, one or all, or dismiss. */
+  restoreRows(t) {
+    const list = H.pendingRestore();
+    if (!list.length) return [];
+    return [v_flex().id("har-restore").m(4).p(8).gap(6).rounded(7).bg(t.accent + "14").border_1().border_color(t.accent + "55")
+      .child(div().text_size(11.5).child(`${list.length} conversation${list.length > 1 ? "s" : ""} interrupted by a restart`))
+      .children(list.map((p) => h_flex().id(`rs-${p.address}`).h(22).px(4).gap(6).items_center().rounded(5).cursor_pointer().hover((e) => e.bg(t.hover))
+        .tooltip(`${p.agent === "codex" ? "codex resume" : "claude --resume"} ${p.id}\nin ${H.tilde(p.cwd)} · terminal ${p.address}\nclick: resume this one`)
+        .on_click((_e, cx) => { run("pane.focus", { terminal: p.address }); this.restoreLost(cx, [p]); })
+        .child(this.icon("message", t.dim, 11))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(p.name || H.base(p.cwd) || p.id.slice(0, 8)))
+        .child(div().flex_none().text_size(10).text_color(t.dim).child(H.base(p.cwd)))))
+      .child(h_flex().gap(6)
+        .child(this.button("rs-all", list.length > 1 ? "Resume all" : "Resume", t, (cx) => this.restoreLost(cx), { icon: "play", primary: true }))
+        .child(this.button("rs-no", "Dismiss", t, () => H.dismissRestore())))];
   }
 
   /** OPEN SPACES: every herdr space, the shown one highlighted, with the project and slot it belongs to, so you
@@ -715,8 +764,8 @@ export default class Har extends View {
     const info = H.toolsInfo();
     const toolsLine = !info ? "Looking for har, node and gh…" : info.error ? info.error
       : `har ${H.tilde(info.har)} · node ${H.tilde(info.node)}${info.gh ? ` · gh ${H.tilde(info.gh)}` : " · gh not found (no PR state)"} — found via ${info.how}`;
-    return v_flex().id("har-settings").size_full().p(14).gap(14).bg(t.popover).text_color(t.foreground).text_size(12)
-      .child(h_flex().items_center().child(div().flex_1().font_semibold().text_size(13).child("HAR panel")).child(div().text_size(10.5).text_color(t.dim).child("Esc")))
+    // the rows scroll between the title and the buttons, so the dialog fits a short window
+    const rows = v_flex().px(14).pb(8).gap(14)
       .child(row("Slot view", "Compact: one line per slot. Detailed: cards with branch, PR, cost and pipeline.",
         seg("sv", [["compact", "Compact"], ["detailed", "Detailed"]], H.setting("slotView"), (k) => H.setSetting("slotView", k))))
       .child(row("Agent CLI", cur ? `New slots run: ${cur.run.join(" ")}` : "Installed coding agents found by herdr.",
@@ -730,6 +779,8 @@ export default class Har extends View {
         seg("nm", [["ask", "Ask"], ["quick", "Quick"]], H.setting("newMode"), (k) => H.setSetting("newMode", k))))
       .child(row("Slot click", "Resume: clicking a slot with no agent running resumes its most recent Claude Code or Codex conversation in its worktree. Select: only shows the slot.",
         seg("sc", [["resume", "Resume"], ["select", "Select"]], H.setting("slotClick"), (k) => H.setSetting("slotClick", k))))
+      .child(row("After a restart", "A reboot or a herdr-core crash turns each agent terminal back into a shell. Ask: offer to resume the Claude Code and Codex conversations that ran there. Auto: resume them right away. Off: leave the shells.",
+        seg("rs", [["ask", "Ask"], ["auto", "Auto"], ["off", "Off"]], H.setting("restore"), (k) => { H.setSetting("restore", k); if (k === "off") H.dismissRestore(); })))
       .child(row("Names", "Rename herdr spaces and tabs after their slot: har-project#2 · work-unit.",
         seg("nn", [["on", "On"], ["off", "Off"]], H.setting("nameSpaces") === false ? "off" : "on", (k) => H.setSetting("nameSpaces", k === "on"))))
       .child(row("Links", H.browserInstalled() === false ? "herdr-web-browser is not installed, so links use the system browser. Install builds it with Rust (cargo) and downloads its own Chrome (~200 MB)."
@@ -743,6 +794,8 @@ export default class Har extends View {
         H.chatInstalled() === false
           ? this.button("ch-install", "Install chat", t, () => this.tab("install herdr-claude-chat", ["bash", H.chatInstallScript()], home()), { icon: "play" })
           : div().text_size(11).text_color(t.dim).child("installed")))
+      .child(row("Terminal look", "Gives herdr's terminals the shell, font, text size and colors of the terminal you use (kitty, Ghostty, Alacritty or foot). Runs in a tab that shows what it changed; each changed file is backed up first.",
+        this.button("tl-match", "Match my terminal", t, () => { closeOverlay(p.overlay); this.tab("terminal look", ["node", H.terminalProfileScript(), "--apply"], home()); }, { icon: "terminal" })))
       .child(v_flex().gap(6).pt(4).border_t(1).border_color(t.border)
         .child(div().pt(8).text_size(12).child("Tools"))
         .child(div().text_size(10.5).text_color(info?.error ? t.ansi1 : t.dim).child(toolsLine))
@@ -750,9 +803,11 @@ export default class Har extends View {
           .child(div().text_size(10.5).text_color(t.dim).child("har path"))
           .child(Input.new(this.harInput).h(28).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(11.5).text_color(t.foreground))
           .child(div().text_size(10.5).text_color(t.dim).child("node path"))
-          .child(Input.new(this.nodeInput).h(28).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(11.5).text_color(t.foreground))))
-      .child(div().flex_1())
-      .child(h_flex().gap(8).items_center()
+          .child(Input.new(this.nodeInput).h(28).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(11.5).text_color(t.foreground))));
+    return v_flex().id("har-settings").size_full().bg(t.popover).text_color(t.foreground).text_size(12)
+      .child(h_flex().flex_none().p(14).items_center().child(div().flex_1().font_semibold().text_size(13).child("HAR panel")).child(div().text_size(10.5).text_color(t.dim).child("Esc")))
+      .child(this.scroller("har-settings-rows", rows, t))
+      .child(h_flex().flex_none().p(14).gap(8).items_center().border_t(1).border_color(t.border)
         .child(div().flex_1().text_size(10.5).text_color(t.dim).child(this.saved ? "Saved — looking for the tools again…" : "Leave the paths empty to find them automatically."))
         .child(this.button("set-save", "Save paths", t, (cx) => { this.savePaths(); cx.notify(); }))
         .child(this.button("set-done", "Done", t, () => closeOverlay(p.overlay), { primary: true })));
@@ -1456,6 +1511,6 @@ function paletteHint() {
   return key ? `${key}  commands` : "commands";
 }
 
-function openSettings() { return openOverlay({ mod: "har", kind: "dialog", width: 480, height: 800, props: { view: "settings" } }); }
+function openSettings() { return openOverlay({ mod: "har", kind: "dialog", width: 480, height: 0.9, props: { view: "settings" } }); }
 
 function rank(v) { return { free: 0, safe: 1, caution: 2, keep: 3 }[v] ?? 4; }

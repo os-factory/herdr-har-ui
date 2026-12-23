@@ -2,7 +2,7 @@
 // (`har env status --json`, `har env runs list --json`) and the harness's own
 // `.har/stages.json`, so Mission Control does not need to be running.
 import { exec, run, readTextFile, writeTextFile, hc, panes as panesNow, spaces as spacesNow, agents as agentsNow,
-  shared as sharedNow, setShared as setSharedNow, home, appHome, focused } from "herdr";
+  shared as sharedNow, setShared as setSharedNow, home, appHome, focused, machines } from "herdr";
 
 // Each read of the window state (spaces, panes, agents) or of a shared value copies it out of the app. A render
 // asks for them per slot and per tab, which with many slots and spaces outran herdr's render budget ("This view
@@ -46,7 +46,7 @@ export function setLive(v) {
 }
 export const bump = () => setShared(KEY.tick, Date.now());
 /** Panel settings (persisted): slotView "compact" | "detailed", showFree, agent. */
-export const SETTING_DEFAULTS = { slotView: "compact", showFree: true, spacing: "none", links: "herdr", newMode: "ask", nameSpaces: true, slotClick: "resume" };
+export const SETTING_DEFAULTS = { slotView: "compact", showFree: true, spacing: "none", links: "herdr", newMode: "ask", nameSpaces: true, slotClick: "resume", restore: "ask" };
 export const setting = (k) => (shared("har.settings") ?? {})[k] ?? SETTING_DEFAULTS[k];
 export const setSetting = (k, v) => setShared("har.settings", { ...(shared("har.settings") ?? {}), [k]: v });
 export const expanded = (r) => (shared("har.expanded") ?? {})[r] ?? true;
@@ -160,6 +160,7 @@ const BIN = () => `${home()}/.config/herdr-app/mods/har/bin`;
 export const launchScript = () => `${BIN()}/launch-agent.sh`;
 export const browserInstallScript = () => `${BIN()}/install-browser.sh`;
 export const chatInstallScript = () => `${BIN()}/install-chat.sh`;
+export const terminalProfileScript = () => `${BIN()}/terminal-profile.mjs`;
 
 // herdr-claude-chat: the chat view of a Claude Code terminal (ctrl-shift-j). Installed beside this mod.
 let chatOk = null;
@@ -218,6 +219,75 @@ export async function slotConversations(repo, slot) {
 /** A project's own conversations, without the ones bound to its active slots. */
 export const repoConvs = (repo, onChange) =>
   conversations(repo, onChange, { repo, exclude: (snapshot(repo)?.slots ?? []).filter((s) => s.active && s.branch).map((s) => s.branch) });
+
+// ---- conversations lost with their terminal ------------------------------------------------
+// herdr-core keeps terminals running when the app closes. After a reboot or a core crash it brings each one back
+// under the same address as a plain shell: the agent that ran there is gone. bin/sessions.mjs tells which
+// conversation runs in which terminal; the tree records that (har.sessions), and when a recorded terminal comes
+// back as a shell its conversation is offered again (har.restore), in that same terminal.
+const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const quote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;   // one shell word, in bash, zsh and fish
+const missed = new Map();   // address → scans without its agent while the terminal lived (it quit)
+let scanning = false;
+
+/** Conversations whose terminal was lost: [{ address, agent, id, cwd, name }]. */
+export const pendingRestore = () => { const l = shared("har.restore"); return Array.isArray(l) ? l : []; };
+export const dismissRestore = () => { if (pendingRestore().length) setShared("har.restore", []); };
+
+/** Records the conversation of every terminal. Resolves with the ones just found lost (already added to
+ *  pendingRestore(); none with Settings → After a restart → Off). */
+export async function scanSessions() {
+  if (scanning) return [];
+  scanning = true;
+  try {
+    const recs = shared("har.sessions") ?? {};
+    const { node } = await bins();
+    const r = await runTool(node, [`${BIN()}/sessions.mjs`, JSON.stringify(Object.entries(recs).map(([a, s]) => [a, s.root]))], { timeout: 10000 });
+    const out = JSON.parse(r.stdout);
+    // a window state still loading would look like every terminal was closed
+    if (machines().find((m) => m.name == null)?.layout !== "ready") return [];
+    const here = new Set(panes().map((p) => p.terminal).filter(Boolean));
+    if (!here.size) return [];
+    const next = {}, lost = [], gone = new Set(out.gone), live = new Set(out.live);
+    for (const s of out.sessions) { next[s.address] = { root: s.root, agent: s.agent, id: s.id, cwd: s.cwd, name: s.name }; missed.delete(s.address); }
+    for (const [address, s] of Object.entries(recs)) {
+      if (next[address]) continue;
+      if (gone.has(address)) {            // its shell is gone: lost and brought back, or closed
+        if (here.has(address) && !live.has(s.id)) lost.push({ address, agent: s.agent, id: s.id, cwd: s.cwd, name: s.name });
+      } else {                            // the agent quit; one scan of grace for a session file read mid-write
+        const n = (missed.get(address) ?? 0) + 1;
+        if (n < 2) { missed.set(address, n); next[address] = s; }
+      }
+      if (!next[address]) missed.delete(address);
+    }
+    if (!sameJson(next, recs)) setShared("har.sessions", next);
+    const fresh = setting("restore") === "off" ? [] : lost;
+    const had = pendingRestore();
+    const keep = had.filter((p) => here.has(p.address) && !next[p.address] && !live.has(p.id) && !fresh.some((f) => f.address === p.address));
+    const pending = [...keep, ...fresh];
+    if (!sameJson(pending, had)) setShared("har.restore", pending);
+    return fresh;
+  } catch { return []; }
+  finally { scanning = false; }
+}
+
+/** Types the resume command into each lost conversation's terminal. A terminal that runs something else by
+ *  now is left pending. Resolves { done, left }. */
+export async function resumeLost(list = pendingRestore()) {
+  const failed = new Set();
+  let done = 0;
+  for (const p of list) {
+    const pane = panes().find((x) => x.terminal === p.address);
+    if (!pane) continue;
+    if (!pane.program?.shell) { failed.add(p.address); continue; }
+    const cmd = p.agent === "codex" ? `codex resume ${p.id}` : `claude --resume ${p.id}`;
+    const r = await hc(["send", p.address, p.cwd && pane.cwd !== p.cwd ? `cd ${quote(p.cwd)} && ${cmd}` : cmd]).catch(() => null);
+    if (r?.code === 0) done++; else failed.add(p.address);
+  }
+  const tried = new Set(list.map((p) => p.address));
+  setShared("har.restore", pendingRestore().filter((p) => !tried.has(p.address) || failed.has(p.address)));
+  return { done, left: failed.size };
+}
 
 // ---- worktree --------------------------------------------------------------------------
 // A slot worktree's git state (bin/worktree.mjs): branch, base, ahead/behind, changed files and the commits to

@@ -279,6 +279,27 @@ These don't appear in the project's own Conversations list.
 - **A conversation still open in Claude Desktop** (or a terminal outside herdr) isn't resumed a second time, since two copies would write to one conversation. The click shows the slot's space and tells you where it's open.
 
 Several conversations in one worktree are normal: the newest is the one a click resumes, and the others stay a click away in the list.
+
+## After a restart
+
+herdr-core keeps your terminals running when you close the app or log out, so reopening herdr shows them as they were. A reboot or a herdr-core crash is different: herdr brings each terminal back in its tab, under the same address, as a plain shell in its last folder. The agent that ran there is gone.
+
+The panel records which Claude Code or Codex conversation runs in which terminal (every 15 s). When a recorded terminal comes back as a shell:
+
+- a box at the top of the sidebar lists the interrupted conversations, with **Resume all** and **Dismiss**. Click one line to resume only that conversation;
+- a toast says the same, and clicking it resumes them all (also `har.restore`).
+
+Resuming types `claude --resume <id>` (or `codex resume <id>`) into that same terminal, after a `cd` when the shell isn't in the conversation's folder. Tabs and splits stay where they were. A terminal that runs something else by then is left in the list. A conversation you quit yourself, or one that is open somewhere else, is never offered.
+
+**Settings → After a restart** chooses between **Ask** (the default), **Auto** (resume without asking) and **Off**.
+
+One herdr-core setting in `~/.config/herdr-core/config.toml` goes well with it. It belongs to herdr-core, not this mod, and applies at the next recovery without a restart:
+
+```toml
+restore_screen = true   # a recovered terminal shows the lost program's last screen above the new shell
+```
+
+Limits: a conversation started less than 15 s before the loss may not be recorded. Codex is matched through `/proc`, so only on Linux.
 ## Status bar
 
 The selected project and its profile, slots in use, agents working, agents needing you, failing verifies, stale slots, the project's OTel cost and tokens, when the data was last refreshed, and a Mission Control link. Like herdr's own status bar, it also shows the shown space's branch, its machine when it isn't this computer, and the command palette key (**Ctrl+Shift+P commands**; click it to open the palette).
@@ -297,12 +318,31 @@ Open them with the gear in the tree header (**HAR settings**), or `har.settings`
 | Spacing | **None** (the default: terminals and panels edge to edge, separated by 1px lines), **Compact** (4px gaps, small corners) or **Comfortable** (8px gaps, rounded corners). Changing it rewrites the spacing values in `~/.config/herdr-app/layouts/har.json`, and herdr applies it immediately. |
 | New discussion | **Ask** (default): the dialog with work unit, title and first message. **Quick**: launch the first free slot right away. |
 | Slot click | **Resume** (default): clicking a slot with no agent running resumes its most recent conversation. **Select**: clicking only selects it. |
+| After a restart | **Ask** (default): offer to resume the conversations whose terminal a reboot or a herdr-core crash turned back into a shell. **Auto**: resume them right away. **Off**: leave the shells. See [After a restart](#after-a-restart). |
 | Names | **On** (default): herdr spaces are renamed `har-project#2 · work-unit` and their unnamed tabs `#2 · work-unit`. A space you named yourself is left alone. |
 | Links | **herdr browser** (the default when [herdr-web-browser](https://github.com/MattJColes/herdr-web-browser) is installed): preview, PR and Mission Control links open in a browser pane beside the focused one. **System browser** opens them as before. |
 | Chat view | Shows whether [herdr-claude-chat](#chat-view) is installed, with an **Install chat** button when it isn't. |
+| Terminal look | **Match my terminal** gives herdr's terminals the look of the terminal you use. See [Matching your terminal](#matching-your-terminal). |
 | Tools | Shows where `har`, `node` and `gh` were found and how. **har path** / **node path** set them by hand (`~/` works); leave them empty to find them automatically. **Save paths** looks again right away. |
 
 Settings, the project list and which projects are open are saved in herdr's shared state, so they survive restarts.
+
+## Matching your terminal
+
+herdr's terminals start with herdr's own font and colors, and with your login shell. **Settings → Terminal look → Match my terminal** (or `./install.sh --match-terminal`) reads the config of the terminal you use and copies what it sets:
+
+| From your terminal | Goes to |
+|---|---|
+| Font family and size | `font` and `font_size` in `~/.config/herdr-app/settings.json`. Points become herdr's pixels at your zoom; a font that isn't installed is skipped. |
+| Background, foreground and the 16 colors, when the config names all of them | a theme, `~/.config/herdr-app/themes/terminal-<name>.json`, and `theme` in `settings.json`. It colors herdr's panels too. |
+| The shell it starts, when it isn't your login shell | `shell = [...]` in `~/.config/herdr-core/config.toml`, for new terminals. An existing `shell` line is kept. |
+
+- It reads **kitty** (with its `include` files), **Ghostty**, **Alacritty** (`alacritty.toml`) and **foot**. The terminal is `$TERMINAL`, else the first entry of `xdg-terminals.list`, else the first of those with a config file.
+- It runs in a tab and prints each value before and after. Every file it changes is backed up beside itself (`settings.json.bak.<time>`), and nothing is written for a value the config doesn't set.
+- Colors that come from a named theme, or that your shell sets at startup, aren't in the config, so the theme is left alone.
+- To look first: `node ~/.config/herdr-app/mods/har/bin/terminal-profile.mjs` prints what it would change; `--apply` writes it, `--terminal <name>` picks the terminal.
+
+Key bindings and cursor style aren't copied: herdr has its own `keys.json`, and programs set their own cursor.
 
 ## Key commands
 
@@ -323,6 +363,7 @@ Bind them in `~/.config/herdr-app/keys.json`, for example `"alt-n": "har.new"`.
 | `har.settings` | Open settings |
 | `har.toggle-panel` | Hide / show the right panel |
 | `har.refresh` | Refresh now |
+| `har.restore` / `har.restore-dismiss` | Resume, or dismiss, the conversations [interrupted by a restart](#after-a-restart) |
 | `har.next-repo` | Select the next project |
 
 Commands are handled by the status bar's copy of the mod, so they keep working while the right panel is hidden.
@@ -366,6 +407,7 @@ On macOS the patch only adds fallbacks.
 | PRs | `gh pr list --state all` (last 100) | at most once a minute |
 | Cost and tokens | Mission Control `GET /api/repos/:id/usage` | same as slots |
 | Agents and their status | herdr itself (`agents()`, `panes()`) | live |
+| The conversation in each terminal | `~/.claude/sessions/<pid>.json`, the rollout file a Codex process holds open, and each process's `HC_TERMINAL_ID` (`mods/har/bin/sessions.mjs`) | 15 s |
 
 The panels only change anything through the HAR commands you click (launch, verify, complete, teardown), and each one runs in a visible herdr terminal.
 
