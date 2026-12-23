@@ -7,18 +7,21 @@
 #   ./install.sh --no-chat           skip herdr-claude-chat (and its toggle in the tab row)
 #   ./install.sh --browser-agents    also let herdr-web-browser add its section to Claude Code /
 #                                    Codex / OpenCode / Pi global instructions (off by default)
+#   ./install.sh --match-terminal    also give herdr's terminals the shell, font and colors of the terminal
+#                                    you use (kitty, Ghostty, Alacritty, foot); off by default
 #   HERDR_CONFIG=/path ./install.sh
 #   HERDR_BROWSER_SRC=/path ./install.sh   where herdr-web-browser is cloned (~/.local/src/herdr-web-browser)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 dest=${HERDR_CONFIG:-$HOME/.config/herdr-app}
-mode=copy browser=yes browser_agents=no chat=yes
+mode=copy browser=yes browser_agents=no chat=yes match=no
 for a in "$@"; do
   case "$a" in
     --link) mode=link ;;
     --no-browser) browser=no ;;
     --no-chat) chat=no ;;
     --browser-agents) browser_agents=yes ;;
+    --match-terminal) match=yes ;;
     -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) echo "unknown option: $a (see --help)"; exit 2 ;;
   esac
@@ -69,6 +72,13 @@ def walk(n):
 walk(j.get("root", j)); json.dump(j, open(path, "w"), indent=2)
 PY
   fi
+fi
+
+# ---- the look of your own terminal (opt-in) --------------------------------------------------
+# Settings → Terminal look runs the same script later.
+if [ "$match" = yes ]; then
+  if command -v node >/dev/null; then HERDR_APP_HOME="$dest" node "$dest/mods/har/bin/terminal-profile.mjs" --apply || echo "→ terminal look not applied"
+  else echo "→ --match-terminal needs node on PATH: skipped"; fi
 fi
 
 if command -v herdr-app >/dev/null; then

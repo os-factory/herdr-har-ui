@@ -51,6 +51,10 @@ The **project overview** shows:
 
 Clicking a slot takes you back to its agent, or resumes its last Claude Code or Codex conversation when none is running. The slot view lists all of its conversations.
 
+After a reboot or a herdr-core crash, herdr brings each terminal back as a plain shell. The panel remembers which Claude Code or Codex conversation ran in which terminal and offers to resume them in place (**Settings → After a restart**: Ask, Auto or Off).
+
+**Settings → Terminal look → Match my terminal** (or `./install.sh --match-terminal`) gives herdr's terminals the shell, font and colors of the terminal you already use: kitty, Ghostty, Alacritty or foot.
+
 The **slot view** shows the work unit, branch and base, Git & PR state with a "safe to free" verdict, and usage. It also lists previews, the herdr agents in the worktree, readiness warnings and recent runs. Its verification pipeline updates live while `har env verify` runs in its tab. Its buttons are Verify --full, Verify, Open space, Start agent, Mission Control, Complete… and Teardown….
 
 ![Work units with their slot, attempts and cost](docs/screenshots/work-unit-view.png)
@@ -114,7 +118,7 @@ mods/har/main.js           views: tree, detail, status, free (dialog), settings
 mods/har/data.js           data layer: har CLI, git, gh, Mission Control
 mods/har/lanes.js          commit-graph lane layout, from herdr-git-graph (MIT, Rabeeh T A)
 mods/har-tabs/main.js      the tab row: herdr's tabs mod with the Mission Control | Files | Changes buttons
-mods/har/bin/              launch-agent.sh (free → launch → agent), collect.mjs (git + work units), worktree.mjs (a slot's files and commits), conversations.mjs, find-tools.sh (finds har/node/gh),
+mods/har/bin/              launch-agent.sh (free → launch → agent), collect.mjs (git + work units), worktree.mjs (a slot's files and commits), conversations.mjs, sessions.mjs (the conversation in each terminal), terminal-profile.mjs (the look of your own terminal), find-tools.sh (finds har/node/gh),
                            install-browser.sh, install-chat.sh
 mods/har/patches/          claude-chat-linux.patch (herdr-claude-chat on Linux and under wrappers)
 mods/har/icons/            Lucide icons (ISC)
