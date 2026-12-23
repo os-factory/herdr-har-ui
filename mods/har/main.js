@@ -9,7 +9,7 @@
 
 import { View, div, svg, PathBuilder } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
-import { home, props, theme, run, notify, checking, openOverlay, closeOverlay, pickFolder, knownAgents, settings, nextCommand, keys, window as appWindow } from "herdr";
+import { home, props, theme, run, notify, checking, openOverlay, closeOverlay, pickFolder, knownAgents, settings, nextCommand, keys, layout, window as appWindow } from "herdr";
 import * as H from "./data.js";
 import { layoutLanes } from "./lanes.js";
 
@@ -17,11 +17,38 @@ const ICON = (n) => `mods/har/icons/${n}.svg`;
 const SPIN = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const POLL_MS = 10000;
 const SESSIONS_MS = 15000;
+const REFRESH_MAX = 90000;   // a refresh running longer is given up on, so one that hangs does not freeze its project
 const SPACES_KEY = "__open-spaces__";   // its open/closed state lives with the projects' (har.expanded)
 const mono = () => settings().font_family ?? "JetBrains Mono";   // the terminal font
 const ROW = 24, LANE = 12, LANE_PAD = 6;   // the worktree graph: row height, lane width, left padding
 const CLEAR = "#00000000";
 const NOT_AGENT = /browser/i;   // programs herdr lists next to agents that can't take a prompt
+// Mission Control's sections in their default order; dragging a section's title saves another (Settings key sectionOrder).
+const SECTIONS = {
+  overview: ["usage", "pipeline", "lines", "work"],
+  slot: ["pipeline", "usage", "readiness", "git", "hints", "worktree", "previews", "agents", "convs", "runs"],
+};
+function sectionOrder(view) {
+  const saved = (H.setting("sectionOrder") ?? {})[view] ?? [], all = SECTIONS[view];
+  return [...saved.filter((k) => all.includes(k)), ...all.filter((k) => !saved.includes(k))];
+}
+
+// The HAR panel is the "har-panel" child of the right panel's stack, next to Files and Changes
+// (the tab row's Mission Control | Files | Changes | Browser buttons, mods/har-tabs).
+function layoutNode(n, id) {
+  if (n?.id === id) return n;
+  for (const c of n?.children ?? []) { const f = layoutNode(c, id); if (f) return f; }
+  return null;
+}
+function showHarPanel() {
+  run("layout.select", { stack: "panel-body", child: "har-panel" });
+  run("layout.show", { id: "panel" });
+}
+function toggleHarPanel() {
+  const L = layout(), panel = layoutNode(L, "panel"), body = layoutNode(L, "panel-body");
+  if (panel && !panel.hidden && body?.active === "har-panel") run("layout.hide", { id: "panel" });
+  else showHarPanel();
+}
 
 function statusColor(t, s) {
   return { blocked: t.blocked, done: t.done, working: t.working, idle: t.idle, pass: t.ansi2, fail: t.ansi1, running: t.working, skipped: t.dim }[s] ?? t.dim;
@@ -41,14 +68,14 @@ export default class Har extends View {
     if (this.view === "tree" || this.view === "free" || this.view === "settings") this.loadAgents(cx);
     if (this.view === "tree") {
       const seed = props()?.repos ?? [];
-      if (!H.repos().length && seed.length) H.setRepos(H.repos(seed));
+      if (!H.reposStored() && seed.length) H.setRepos(H.repos(seed));
       // first run without a seed: start from the harnesses HAR already knows (~/.har/repos.json)
-      if (!H.repos().length) cx.spawn(async (cx) => {
+      if (!H.reposStored()) cx.spawn(async (cx) => {
         const known = await H.knownRepos().catch(() => []);
-        if (known.length && !H.repos().length) { H.setRepos(known.slice(0, 8)); for (const r of H.repos()) this.refresh(cx, r); }
+        if (known.length && !H.reposStored()) { H.setRepos(known.slice(0, 8)); for (const r of H.repos()) this.refresh(cx, r); }
         cx.notify();
       });
-      this.busy = new Set();
+      this.busy = new Map();     // repo → when its running refresh started
       this.query = "";
       this.found = null;
       this.search = InputState.new({ placeholder: "Search repo, work unit, slot, PR, prompt…" });
@@ -107,8 +134,10 @@ export default class Har extends View {
     }
     if (this.view === "free") {
       const p = props();
+      this.refresh(cx, p.repo);
       const snap = H.snapshot(p.repo);
-      const ranked = (snap?.slots ?? []).map((s) => ({ s, f: H.slotFacts(snap, s) }))
+      const next = H.nextSlot(p.repo, snap);
+      const ranked = (snap?.slots ?? []).filter((s) => s.active || s.id === next?.id).map((s) => ({ s, f: H.slotFacts(snap, s) }))
         .sort((a, b) => rank(a.f.verdict) - rank(b.f.verdict) || new Date(a.s.lastRunAt ?? a.s.since ?? 0) - new Date(b.s.lastRunAt ?? b.s.since ?? 0));
       this.pick = ranked.find((x) => x.f.verdict !== "keep")?.s.id ?? null;
       this.freeMode = "teardown";
@@ -134,10 +163,11 @@ export default class Har extends View {
     if (c === "new") return this.newDiscussion(repo, cx);
     if (c === "chat") return repo && this.chatInRepo(repo);
     if (c === "free") return repo && this.freeMerged(repo);
+    if (c === "remove-repo") { const r = H.pendingRemoval(); H.setPendingRemoval(null); return r && H.removeRepo(r); }
     if (c === "settings") return openSettings();
     if (c === "restore") return this.restoreLost(cx);
     if (c === "restore-dismiss") return H.dismissRestore();
-    if (c === "toggle-panel") return run("layout.toggle", { id: "har-panel" });
+    if (c === "toggle-panel") return toggleHarPanel();
     if (c === "find-tools") return H.resetBins();   // look for har/node/gh again
     if (c === "toggle-view") return H.setSetting("slotView", H.setting("slotView") === "compact" ? "detailed" : "compact");
     if (c === "choose") return repo && openOverlay({ mod: "har", kind: "dialog", width: 640, height: 0.82, props: { view: "free", repo } });
@@ -149,13 +179,19 @@ export default class Har extends View {
 
   // ---- data ----------------------------------------------------------------
   refresh(cx, repo = H.currentRepo()) {
-    if (!repo || this.busy?.has(repo)) return;
-    this.busy?.add(repo);
+    const started = Date.now();
+    if (!repo || started - (this.busy?.get(repo) ?? 0) < REFRESH_MAX) return;
+    this.busy?.set(repo, started);
+    const current = () => !this.busy || this.busy.get(repo) === started;
     if (repo === H.currentRepo()) { this.loadedTick = H.tick(); this.loadedRepo = repo; }
     cx.spawn(async (cx) => {
-      try { H.store(repo, await H.load(repo)); if (this.view === "tree") H.syncNames(repo, H.snapshot(repo)); }
-      catch (e) { H.store(repo, { ...(H.snapshot(repo) ?? { slots: [], runs: [], stages: [] }), at: Date.now(), error: String(e) }); }
-      finally { this.busy?.delete(repo); cx.notify(); }
+      try {
+        const data = await H.load(repo);
+        if (!current()) return;
+        H.store(repo, data);
+        if (this.view === "tree") H.syncNames(repo, H.snapshot(repo));
+      } catch (e) { if (current()) H.store(repo, { ...(H.snapshot(repo) ?? { slots: [], runs: [], stages: [] }), at: Date.now(), error: String(e) }); }
+      finally { if (current()) this.busy?.delete(repo); cx.notify(); }
     });
   }
 
@@ -234,6 +270,7 @@ export default class Har extends View {
       // claude / codex take the first message as their prompt argument
       argv: H.withPath(["bash", H.launchScript(), repo, String(id), free, work, title, "--", ...agent.run, ...(message ? [message] : [])]),
     });
+    H.holdSlot(repo, id);
     H.selectSlot(id);
   }
 
@@ -247,13 +284,18 @@ export default class Har extends View {
     else run("space.new", { name: H.chatLabel(repo), folder: repo, argv });
   }
 
-  /** New discussion: first free slot, or ask which one to free. */
+  /** New discussion: the dialog with the next available slot picked; Settings → New discussion → Quick launches it right away. */
   newDiscussion(repo, cx) {
-    const snap = repo ? H.snapshot(repo) : null;
-    if (!snap) return;
-    const free = snap.slots.find((s) => !s.active);
-    if (free && H.setting("newMode") === "quick") return this.launchWithAgent(repo, free.id);
-    openOverlay({ mod: "har", kind: "dialog", width: 640, height: 0.82, props: { view: "free", repo } });
+    if (!repo || this.picking) return;
+    const choose = () => openOverlay({ mod: "har", kind: "dialog", width: 640, height: 0.82, props: { view: "free", repo } });
+    if (H.setting("newMode") !== "quick") return choose();
+    this.picking = true;   // one click, one slot: a double click doesn't launch two
+    cx.spawn(async (cx) => {
+      try {
+        const next = await H.readNextSlot(repo);
+        if (next) this.launchWithAgent(repo, next.id); else choose();
+      } catch { choose(); } finally { this.picking = false; cx.notify(); }
+    });
   }
 
   verify(repo, slot, full) {
@@ -273,10 +315,18 @@ export default class Har extends View {
     run("space.new", { name: `${H.base(repo)}#${slot.id}${slot.work ? ` · ${slot.work}` : ""}`, folder: slot.workDir });
   }
 
+  /** Clicking an open space does what clicking its owner in the tree does: a slot's space opens that slot
+   *  (Mission Control shows it, its agent is focused), a project's chat space selects the project. */
+  openOwnedSpace(sp, own) {
+    if (own?.slot) return this.openSlot(own.repo, own.slot);
+    if (own) { H.selectRepo(own.repo); H.selectSlot(null); showHarPanel(); }
+    run("space.select", { id: sp.id });
+  }
+
   /** Clicking a slot: its agent if one is running there, else (Settings → Slot click → Resume) its most recent
    *  conversation, resumed in the slot's space. A slot with no conversation shows (or opens) its space. */
   openSlot(repo, s) {
-    H.selectRepo(repo); H.selectSlot(s.id); run("layout.show", { id: "har-panel" });
+    H.selectRepo(repo); H.selectSlot(s.id); showHarPanel();
     if (!s.active) return;
     const live = H.slotAgents(s);
     if (live.length) return run("agent.focus", { terminal: (live.find((a) => a.status === "blocked") ?? live[0]).address });
@@ -369,6 +419,15 @@ export default class Har extends View {
     openOverlay({ mod: "confirm", kind: "dialog", width: 420, props: { title, detail, command: { name: "tab.new", args: { name, folder: repo, argv: H.withPath(argv) } } } });
   }
 
+  /** Asks before taking a project off the sidebar; Confirm runs har.remove-repo (handled by the status bar). */
+  confirmRemoveRepo(r) {
+    H.setPendingRemoval(r);
+    openOverlay({ mod: "confirm", kind: "dialog", width: 420, props: {
+      title: `Remove ${H.base(r)} from the sidebar?`,
+      detail: `${H.tilde(r)} and its slots, worktrees and branches are left alone. To add it back, search for it or use + in the header.`,
+      command: { name: "har.remove-repo", args: {} } } });
+  }
+
   addRepo(dir) {
     if (!dir) return;
     const list = H.repos();
@@ -399,19 +458,51 @@ export default class Har extends View {
     const c = div().px(5).py(0.5).flex_none().rounded(4).border_1().border_color(color + "66").text_size(10).text_color(color).child(text);
     if (!opts.url) return c;
     return c.id(opts.id ?? `chip-${text}`).cursor_pointer().hover((s) => s.bg(color + "22")).tooltip(opts.url)
-      .on_click((_e, cx) => { cx.stop_propagation(); H.openUrl(opts.url); });
+      .on_click((_e, cx) => { cx.stop_propagation(); (opts.system ? H.openSystemUrl : H.openUrl)(opts.url); });
   }
 
-  prChip(pr, t, id) {
+  prChip(pr, t, id, opts = {}) {
     if (!pr) return null;
     const c = pr.state === "MERGED" ? t.ansi5 ?? t.accent : pr.state === "CLOSED" ? t.dim : pr.isDraft ? t.muted : t.ansi2;
-    return this.chip(`PR #${pr.number} ${pr.state === "OPEN" ? (pr.isDraft ? "draft" : "open") : pr.state.toLowerCase()}`, c, t, { url: pr.url, id });
+    return this.chip(`PR #${pr.number} ${pr.state === "OPEN" ? (pr.isDraft ? "draft" : "open") : pr.state.toLowerCase()}`, c, t, { url: pr.url, id, ...opts });
   }
 
   section(title, t, right) {
     return h_flex().px(14).pt(14).pb(6).items_center().gap(6)
       .child(div().text_size(10.5).font_semibold().text_color(t.dim).child(title.toUpperCase()))
       .child(div().flex_1()).when(Boolean(right), (e) => e.child(right));
+  }
+
+  /** Lays out a view's sections ({key: [header, ...body]}, empty when absent) in the saved order. Drag a
+   *  section by its title onto another to move it there. */
+  arrange(view, blocks, t) {
+    const order = sectionOrder(view);
+    const shown = order.filter((k) => blocks[k]?.length);
+    const drag = this.drag?.view === view ? this.drag : null;
+    const from = drag ? shown.indexOf(drag.key) : -1;
+    return shown.map((k, i) => {
+      const [head, ...body] = blocks[k];
+      const target = drag && drag.over === k && drag.key !== k;
+      return v_flex().id(`sec-${view}-${k}`).relative()
+        .when(Boolean(drag), (e) => e.cursor_grabbing())
+        .when(drag?.key === k, (e) => e.opacity(0.5))
+        .when(target, (e) => e.child(div().absolute().left(14).right(14).h(2).bg(t.accent).when(from < i, (l) => l.bottom(0)).when(from > i, (l) => l.top(0))))
+        .on_mouse_move((_e, cx) => {
+          if (this.drag?.view === view && this.drag.over !== k) { this.drag.over = k; cx.notify(); }
+        })
+        .on_mouse_up("left", (_e, cx) => {
+          const d = this.drag;
+          this.drag = null;
+          if (d?.view === view && d.key !== k) {
+            const next = order.filter((x) => x !== d.key);
+            next.splice(next.indexOf(k) + (shown.indexOf(d.key) < i ? 1 : 0), 0, d.key);
+            H.setSetting("sectionOrder", { ...(H.setting("sectionOrder") ?? {}), [view]: next });
+          }
+          cx.notify();
+        })
+        .child(div().when(!drag, (e) => e.cursor_grab()).on_mouse_down("left", () => { this.drag = { view, key: k, over: k }; }).child(head))
+        .children(body);
+    });
   }
 
   scroller(id, body, t) {
@@ -427,7 +518,7 @@ export default class Har extends View {
       const r = by.get(name);
       const state = !r ? "none" : r.state ?? (r.skipped ? "skipped" : r.pass ? "pass" : "fail");
       const c = state === "none" ? t.border : statusColor(t, state);
-      return div().flex_1().h_full().rounded(2).bg(c).when(state === "running", (e) => e.opacity(0.6));
+      return div().flex_1().h_full().rounded(2).bg(c).when(state === "running", (e) => e.loop("opacity", { from: 0.3, to: 1, period: 900 }));
     }));
   }
 
@@ -508,6 +599,8 @@ export default class Har extends View {
       .children(q ? [] : this.restoreRows(t))
       .children(q ? [] : this.spaceRows(t))
       .children(groups.flatMap((g) => this.projectGroup(g, cur, sel, compact, showFree, q, t)))
+      .when(!q && !mine.length, (e) => e.child(div().px(8).py(6).text_size(11.5).text_color(t.dim)
+        .child("No projects. Add one with + above, or search to find HAR projects on this machine.")))
       .when(Boolean(q) && !groups.length && !others.length, (e) => e.child(div().px(8).py(6).text_size(11.5).text_color(t.dim)
         .child(this.found ? "Nothing matches." : "Searching this machine…")))
       .when(others.length > 0, (e) => e.child(div().px(8).pt(10).pb(4).text_size(10).font_semibold().text_color(t.dim).child("OTHER HARNESSES ON THIS MACHINE"))
@@ -542,7 +635,7 @@ export default class Har extends View {
   }
 
   /** OPEN SPACES: every herdr space, the shown one highlighted, with the project and slot it belongs to, so you
-   *  can see where a click on a slot will take you. A click shows that space. */
+   *  can see where a click on a slot will take you. A click acts as a click on its slot (or project) in the tree. */
   spaceRows(t) {
     const ix = H.spaceIndex(), list = ix.all;
     if (!list.length) return [];
@@ -563,7 +656,7 @@ export default class Har extends View {
       rows.push(h_flex().id(`sp-${sp.id}`).px(8).h(26).gap(7).items_center().rounded(7).cursor_pointer()
         .bg(sp.active ? t.selected : CLEAR).hover((e) => e.bg(sp.active ? t.selected : t.hover))
         .tooltip(`${sp.name}\n${H.tilde(sp.folder)} · ${sp.tabs.length} tab${sp.tabs.length === 1 ? "" : "s"}, ${agents} agent${agents === 1 ? "" : "s"}${own ? `\nbelongs to ${whose}` : ""}\nright-click: rename, worktree, close`)
-        .on_click(() => run("space.select", { id: sp.id }))
+        .on_click(() => this.openOwnedSpace(sp, own))
         // Herdr's own space menu: Rename, New / Open / Remove worktree, Close
         .on_mouse_down("right", () => openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: sp.id } } }))
         .on_hover((on, cx) => { if (on) this.hoverSpace = sp.id; else if (this.hoverSpace === sp.id) this.hoverSpace = null; cx.notify(); })
@@ -584,6 +677,8 @@ export default class Har extends View {
   projectGroup({ r, snap, slots }, cur, sel, compact, showFree, q, t) {
     const open = q ? true : H.expanded(r);
     const isCur = r === cur;
+    // the "new slot" bar starts new discussions; the header only gets a + when that bar is never drawn
+    const freeBar = compact && showFree;
     const all = snap?.slots ?? [];
     const active = all.filter((s) => s.active);
     const dirs = active.map((s) => s.workDir);
@@ -601,27 +696,36 @@ export default class Har extends View {
       .child(h_flex().flex_1().min_w(0).gap(6).items_center()
         .child(div().flex_none().text_size(12.5).font_semibold().text_color(isCur ? t.foreground : t.muted).child(H.base(r)))
         .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(H.tilde(r).replace(/\/[^/]+$/, ""))))
-      .child(div().flex_none().text_size(10.5).text_color(active.length ? t.muted : t.dim).child(snap ? `${active.length}/${all.length}` : ""))
+      .child(div().flex_none().text_size(10.5).text_color(active.length ? t.muted : t.dim).child(active.length ? String(active.length) : ""))
       .child(div().id(`pg-chat-${r}`).size(22).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
         .hover((s) => s.bg(t.hover)).tooltip(`Chat in ${H.base(r)} without a slot (${H.agentChoice()} in ${H.tilde(r)})`)
         .on_click((_e, cx) => { cx.stop_propagation(); H.selectRepo(r); this.chatInRepo(r); })
         .child(this.icon("message", t.muted, 13)))
-      .child(div().id(`pg-new-${r}`).size(22).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
+      .when(!freeBar, (e) => e.child(div().id(`pg-new-${r}`).size(22).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
         .hover((s) => s.bg(t.hover)).tooltip(`New discussion in ${H.base(r)} (${H.agentChoice()})`)
         .on_click((_e, cx) => { cx.stop_propagation(); H.selectRepo(r); this.newDiscussion(r, cx); })
-        .child(this.icon("plus", t.muted, 13)));
+        .child(this.icon("plus", t.muted, 13))))
+      // hover-only ×, like OPEN SPACES; a fixed-width spacer otherwise so the row doesn't shift
+      .on_hover((on, cx) => { if (on) this.hoverRepo = r; else if (this.hoverRepo === r) this.hoverRepo = null; cx.notify(); })
+      .child(this.hoverRepo === r
+        ? div().id(`pg-x-${r}`).size(22).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
+            .hover((e) => e.bg(t.ansi1 + "33")).tooltip(`Remove ${H.base(r)} from the sidebar\nIts folder, slots and worktrees are left alone; search finds it again`)
+            .on_click((_e, cx) => { cx.stop_propagation(); this.hoverRepo = null; this.confirmRemoveRepo(r); cx.notify(); })
+            .child(this.icon("x", t.muted, 12))
+        : div().w(22).flex_none());
     if (!open) { delete this.convShown[r]; return [head]; }
     if (!snap) return [head, div().pl(30).py(3).text_size(11).text_color(t.dim).child("reading…")];
     const shown = slots.filter((s) => s.active);
-    const free = all.filter((s) => !s.active);
+    const next = H.nextSlot(r, snap);
     const rows = shown.map((s) => compact ? this.slotRow(r, snap, s, isCur && s.id === sel, t) : div().pl(14).child(this.slotCard(r, snap, s, isCur && s.id === sel, t)));
-    if (showFree && !q && free.length) {
-      rows.push(compact
-        ? h_flex().id(`pg-free-${r}`).pl(30).pr(6).h(24).gap(6).items_center().rounded(6).cursor_pointer().hover((e) => e.bg(t.hover))
-            .tooltip(`Launch slot ${free[0].id} and start ${H.agentChoice()}`).on_click(() => { H.selectRepo(r); this.launchWithAgent(r, free[0].id); })
-            .child(this.dot(t.border, 6)).child(div().text_size(11).text_color(t.dim).child(`${free.length} free · ${free.map((s) => `#${s.id}`).join(" ")}`))
-            .child(div().flex_1()).child(this.icon("play", t.dim, 11))
-        : div().pl(14).children(free.map((s) => this.slotCard(r, snap, s, false, t))));
+    if (freeBar && all.length) {
+      rows.push(h_flex().id(`pg-free-${r}`).pl(30).pr(6).h(24).gap(6).items_center().rounded(6).cursor_pointer().hover((e) => e.bg(t.hover))
+        .tooltip(`New discussion in ${H.base(r)} (${H.agentChoice()})`).on_click((_e, cx) => { H.selectRepo(r); this.newDiscussion(r, cx); })
+        .child(this.dot(t.border, 6)).child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
+          .child(next ? `new slot · #${next.id}` : "no slot left: pick one to free"))
+        .child(this.icon("plus", t.muted, 13)));
+    } else if (showFree && !compact && !q && next) {
+      rows.push(div().pl(14).child(this.slotCard(r, snap, next, false, t)));
     }
     rows.push(...this.conversationRows(r, q, t));
     if (snap.error && !H.toolsInfo()?.error) rows.unshift(div().pl(30).text_size(10.5).text_color(t.ansi1).truncate().child(snap.error));
@@ -770,12 +874,12 @@ export default class Har extends View {
         seg("sv", [["compact", "Compact"], ["detailed", "Detailed"]], H.setting("slotView"), (k) => H.setSetting("slotView", k))))
       .child(row("Agent CLI", cur ? `New slots run: ${cur.run.join(" ")}` : "Installed coding agents found by herdr.",
         seg("ag", agents.map((a) => [a.key, a.key]), H.agentChoice(), (k) => H.setAgentChoice(k))))
-      .child(row("Free slots", "Show free slots under each project.",
+      .child(row("Next slot", "Show the next available slot under each project.",
         seg("sf", [["on", "Show"], ["off", "Hide"]], H.setting("showFree") ? "on" : "off", (k) => H.setSetting("showFree", k === "on"))))
       .child(row("Spacing", "Gaps and corners around terminals and the right panel.",
         seg("sp", [["none", "None"], ["compact", "Compact"], ["comfortable", "Comfortable"]], H.setting("spacing"),
           (k) => { H.setSetting("spacing", k); H.applySpacing().catch(() => {}); })))
-      .child(row("New discussion", "Ask: a dialog for work unit, title and first message (Enter starts). Quick: launch the first free slot right away.",
+      .child(row("New discussion", "Ask: + opens a dialog for work unit, title and first message, with the next available slot picked (Enter starts). Quick: launch that slot right away.",
         seg("nm", [["ask", "Ask"], ["quick", "Quick"]], H.setting("newMode"), (k) => H.setSetting("newMode", k))))
       .child(row("Slot click", "Resume: clicking a slot with no agent running resumes its most recent Claude Code or Codex conversation in its worktree. Select: only shows the slot.",
         seg("sc", [["resume", "Resume"], ["select", "Select"]], H.setting("slotClick"), (k) => H.setSetting("slotClick", k))))
@@ -904,9 +1008,10 @@ export default class Har extends View {
   renderFree(t, cx) {
     const p = props() ?? {};
     const repo = p.repo, snap = H.snapshot(repo);
-    const rows = (snap?.slots ?? []).map((s) => ({ s, f: H.slotFacts(snap, s) }))
+    const next = H.nextSlot(repo, snap);
+    const rows = (snap?.slots ?? []).filter((s) => s.active || s.id === next?.id).map((s) => ({ s, f: H.slotFacts(snap, s) }))
       .sort((a, b) => rank(a.f.verdict) - rank(b.f.verdict) || a.s.id - b.s.id);
-    const picked = rows.find((x) => x.s.id === this.pick) ?? null;
+    const picked = rows.find((x) => x.s.id === this.pick) ?? rows.find((x) => x.s.id === next?.id) ?? null;
     const close = () => closeOverlay(p.overlay);
     const go = () => {
       if (!picked) return;
@@ -917,7 +1022,7 @@ export default class Har extends View {
     };
     this.submitFree = go;
 
-    const slotRow = (x) => this.slotChoice(snap, x, x.s.id === this.pick, t, (cx) => { this.pick = x.s.id; this.armed = false; cx.notify(); });
+    const slotRow = (x) => this.slotChoice(snap, x, x === picked, t, (cx) => { this.pick = x.s.id; this.armed = false; cx.notify(); });
     const mode = (key, label, hint) => this.freeModeRow(key, label, hint, t);
 
     const keep = picked?.f.verdict === "keep";
@@ -931,7 +1036,7 @@ export default class Har extends View {
         .child(h_flex().items_center().gap(8)
           .child(div().flex_1().text_size(15).font_semibold().child(anyFree ? `New discussion · ${H.base(repo)}` : `New discussion · all ${rows.length} slots of ${H.base(repo)} are taken`))
           .child(div().text_size(11).text_color(t.dim).child("Esc")))
-        .child(div().text_size(11.5).text_color(t.muted).child(anyFree ? "Pick a free slot, or one to free. Slots are ranked from safest to free: merged or empty work first, unpushed or uncommitted work last."
+        .child(div().text_size(11.5).text_color(t.muted).child(anyFree ? "Launch the next slot, or pick one to free. Slots are ranked from safest to free: merged or empty work first, unpushed or uncommitted work last."
           : "Pick the slot to free for the new discussion. Slots are ranked from safest to free: merged or empty work first, unpushed or uncommitted work last.")))
       .when(Boolean(this.workIn), (e) => e.child(v_flex().flex_none().px(18).pb(10).gap(6)
         .child(h_flex().gap(6)
@@ -962,6 +1067,7 @@ export default class Har extends View {
     const sp = H.spacing();
     const shell = (children) => v_flex().id("har-detail").size_full().min_h(0).rounded(sp.radius).overflow_hidden().bg(t.background)
       .when(!sp.divider, (e) => e.border_1().border_color(t.border)).text_color(t.foreground).text_size(12.5)
+      .on_mouse_up("left", (_e, cx) => { if (this.drag) { this.drag = null; cx.notify(); } })
       .child(this.scroller("har-detail-scroll", v_flex().pb(14).children(children), t));
     if (!snap) return shell([div().p(14).text_color(t.dim).child("Waiting for HAR data…")]);
     if (!slot) return shell(this.overview(repo, snap, t, cx));
@@ -995,7 +1101,7 @@ export default class Har extends View {
         .child(this.icon("har", t.accent, 15)).child(div().font_semibold().child(H.base(repo)))
         .child(this.chip(snap.profile ?? "?", t.muted, t)).child(div().flex_1())
         .child(this.button("mc", "Mission Control", t, () => H.openMissionControl(repo, null), { icon: "external" })),
-      div().px(14).pt(10).text_size(11.5).text_color(t.dim).child(`${H.tilde(repo)} · ${active.length}/${snap.slots.length} slots in use`),
+      div().px(14).pt(10).text_size(11.5).text_color(t.dim).child(`${H.tilde(repo)} · ${active.length} slot${active.length === 1 ? "" : "s"} in use`),
       (() => {
         const fr = H.freeable(snap);
         return h_flex().px(14).pt(10).gap(6).flex_wrap()
@@ -1011,13 +1117,15 @@ export default class Har extends View {
       })(),
     ];
 
+    const blocks = { usage: [], pipeline: [], lines: [], work: [] };
+
     // usage
-    out.push(this.section("Usage · OTel", t, snap.usage?.error ? div().text_size(10.5).text_color(t.blocked).child(snap.usage.error) : null));
+    blocks.usage.push(this.section("Usage · OTel", t, snap.usage?.error ? div().text_size(10.5).text_color(t.blocked).child(snap.usage.error) : null));
     if (!snap.usage?.error) {
-      out.push(this.usageBlock(ru.all, t, { label: "Repository total" }));
+      blocks.usage.push(this.usageBlock(ru.all, t, { label: "Repository total" }));
       const perSlot = active.map((s) => ({ s, u: H.slotUsage(snap, s) }));
       const max = Math.max(0.0001, ...perSlot.map((x) => x.u.cost), ru.unattributed.cost);
-      out.push(v_flex().px(14).pt(10).gap(3)
+      blocks.usage.push(v_flex().px(14).pt(10).gap(3)
         .children(perSlot.map(({ s, u }) => h_flex().id(`us-${s.id}`).gap(8).items_center().text_size(11).cursor_pointer().on_click(() => H.selectSlot(s.id))
           .child(div().w(46).flex_none().text_color(t.muted).child(`Slot ${s.id}`))
           .child(div().flex_1().h(6).rounded(3).bg(t.raised).child(div().h_full().rounded(3).bg(t.working + "bb").w(`${u.cost ? Math.max(2, Math.round((u.cost / max) * 100)) : 0}%`)))
@@ -1034,10 +1142,10 @@ export default class Har extends View {
     const verifies = snap.runs.filter((r) => r.kind === "verify" && r.stages).slice(0, 16).reverse();
     const names = [...snap.stages, ...new Set(verifies.flatMap((r) => r.stages.map((x) => x.name)).filter((n) => !snap.stages.includes(n)))];
     const passN = verifies.filter((r) => r.status === "pass").length;
-    out.push(this.section("Pipeline health", t, verifies.length ? div().text_size(10.5).text_color(passN / verifies.length >= 0.8 ? t.ansi2 : t.blocked)
+    blocks.pipeline.push(this.section("Pipeline health", t, verifies.length ? div().text_size(10.5).text_color(passN / verifies.length >= 0.8 ? t.ansi2 : t.blocked)
       .child(`${Math.round((passN / verifies.length) * 100)}% of last ${verifies.length} verifies pass`) : null));
-    if (!verifies.length) out.push(div().px(14).text_size(11.5).text_color(t.dim).child("No verify runs recorded."));
-    else out.push(v_flex().px(14).gap(2).children(names.map((name) => {
+    if (!verifies.length) blocks.pipeline.push(div().px(14).text_size(11.5).text_color(t.dim).child("No verify runs recorded."));
+    else blocks.pipeline.push(v_flex().px(14).gap(2).children(names.map((name) => {
       const cells = verifies.map((r) => r.stages.find((x) => x.name === name) ?? null);
       const ran = cells.filter(Boolean).filter((c) => !c.skipped);
       const fails = ran.filter((c) => !c.pass).length;
@@ -1056,8 +1164,8 @@ export default class Har extends View {
 
     // factory lines
     if (snap.lines?.length) {
-      out.push(this.section(`Factory lines · ${snap.lines.length}`, t));
-      out.push(v_flex().px(14).gap(10).children(snap.lines.map((l) => {
+      blocks.lines.push(this.section(`Factory lines · ${snap.lines.length}`, t));
+      blocks.lines.push(v_flex().px(14).gap(10).children(snap.lines.map((l) => {
         const st = l.stations ?? [];
         const next = st.find((s) => !s.green);
         const green = st.filter((s) => s.green).length;
@@ -1080,9 +1188,9 @@ export default class Har extends View {
 
     // work units
     const units = snap.workUnits ?? [];
-    out.push(this.section(`Work units · ${units.length}`, t));
-    if (!units.length) out.push(div().px(14).text_size(11.5).text_color(t.dim).child("No work units bound yet (har env launch --work-id …)."));
-    out.push(v_flex().px(8).gap(1).children(units.slice(0, 30).map((w) => {
+    blocks.work.push(this.section(`Work units · ${units.length}`, t));
+    if (!units.length) blocks.work.push(div().px(14).text_size(11.5).text_color(t.dim).child("No work units bound yet (har env launch --work-id …)."));
+    blocks.work.push(v_flex().px(8).gap(1).children(units.slice(0, 30).map((w) => {
       const inSlot = active.find((s) => s.work === w.id);
       const u = H.workUsage(snap, w.id);
       return h_flex().id(`wu-${w.id}`).h(36).px(6).gap(8).items_center().rounded(6).hover((e) => e.bg(t.hover))
@@ -1096,7 +1204,7 @@ export default class Har extends View {
         .child(div().w(50).text_right().text_size(11).text_color(u.sessions ? t.foreground : t.dim).child(u.sessions ? H.money(u.cost) : "—"))
         .child(div().w(52).text_right().text_size(10.5).text_color(t.dim).child(H.ago(w.lastAt)));
     })));
-    return out;
+    return [...out, ...this.arrange("overview", blocks, t)];
   }
 
   slotDetail(repo, snap, s, t, cx) {
@@ -1153,7 +1261,7 @@ export default class Har extends View {
     const vc = verdictColor(t, f.verdict);
     const gitBlock = v_flex().px(14).gap(6)
       .child(h_flex().gap(6).items_center().flex_wrap()
-        .when(Boolean(f.pr), (e) => e.child(this.prChip(f.pr, t, "d-pr")))
+        .when(Boolean(f.pr), (e) => e.child(this.prChip(f.pr, t, "d-pr", { system: true })))
         .when(!f.pr, (e) => e.child(this.chip(snap.prs ? "no PR" : "PRs unknown (gh)", t.dim, t)))
         .child(this.chip(`↑${s.ahead ?? "?"} ahead · ↓${s.behind ?? "?"} behind`, t.muted, t))
         .child(this.chip(f.unpushed > 0 ? `${f.unpushed} unpushed` : f.pushed ? "pushed" : (s.ahead ?? 0) > 0 ? "not pushed" : "nothing to push", f.unpushed > 0 ? t.blocked : t.muted, t))
@@ -1166,7 +1274,7 @@ export default class Har extends View {
 
     const previews = entries.length ? h_flex().px(14).gap(6).flex_wrap().children(entries.map(([label, url]) =>
       h_flex().id(`pv-${label}`).h(24).px(8).gap(5).items_center().rounded(6).border_1().border_color(t.border).cursor_pointer()
-        .hover((e) => e.bg(t.hover)).tooltip(url).on_click(() => H.openUrl(url))
+        .hover((e) => e.bg(t.hover)).tooltip(url).on_click(() => H.openSystemUrl(url))
         .child(div().text_size(11.5).child(label)).child(div().text_size(10.5).text_color(t.dim).child(url.replace(/^https?:\/\//, "")))
         .child(this.icon("external", t.dim, 10)))) : null;
 
@@ -1208,11 +1316,18 @@ export default class Har extends View {
         : state === "skipped" ? this.icon("skip", c, 12) : state === "running" ? div().w(12).text_size(11).text_color(c).frames(SPIN, 90)
         : div().size(6).mx(3).rounded(3).border_1().border_color(t.dim);
       const w = r?.ms ? Math.max(2, Math.round((r.ms / maxMs) * 100)) : 0;
-      return h_flex().h(22).gap(8).items_center()
-        .child(div().w(14).text_size(10).text_color(t.dim).child(String(i + 1)))
+      const running = state === "running";
+      // a finished stage's bar grows to its share; the running stage's track breathes until its result lands
+      const fill = div().id(`pb-${s.id}-${name}`).h_full().rounded(3).w(`${w}%`).bg(c + "aa")
+        .transition("width", { duration: 600, easing: "ease-out" });
+      return h_flex().h(22).gap(8).items_center().rounded(5)
+        .when(running, (e) => e.bg(t.working + "14"))
+        .child(div().w(14).text_size(10).text_color(running ? t.working : t.dim).child(String(i + 1)))
         .child(h_flex().w(14).justify_center().child(mark))
-        .child(div().w(110).flex_none().truncate().text_color(state === "pending" || state === "unrun" ? t.muted : t.foreground).child(name))
-        .child(div().flex_1().h(6).rounded(3).bg(t.raised).child(div().h_full().rounded(3).w(`${w}%`).bg(c + "aa")))
+        .child(div().w(110).flex_none().truncate().text_color(state === "pending" || state === "unrun" ? t.muted : running ? t.working : t.foreground)
+          .when(running, (e) => e.loop("opacity", { from: 0.55, to: 1, period: 1200 })).child(name))
+        .child(div().relative().flex_1().h(6).rounded(3).bg(t.raised).child(fill)
+          .when(running, (e) => e.child(div().absolute().inset_0().rounded(3).bg(t.working).loop("opacity", { from: 0.12, to: 0.6, period: 1000 }))))
         .child(div().w(52).text_right().text_size(11).text_color(t.dim).child(r?.ms != null ? H.dur(r.ms) : state === "unrun" ? "full only" : ""));
     }));
 
@@ -1224,20 +1339,24 @@ export default class Har extends View {
       .child(this.dot(hintColor[h.level] ?? t.dim, 6))
       .child(div().flex_1().min_w(0).text_size(11.5).text_color(hintColor[h.level] ?? t.muted).child(h.text))
       .when(Boolean(h.action), (e) => e.child(this.button(`hint-${i}`, ACTION[h.action], t, () => this.hintAction(h.action, repo, s, h), { h: 22 })))));
+    // Default order (SECTIONS.slot): what the slot's code does (pipeline), what it costs (usage), whether it can
+    // run (readiness), where it stands (git & PR), then the rest.
     return [
       header, actions,
-      ...(hs.length ? [this.section("Next steps", t), hintBlock] : []),
-      this.section("Git & PR", t), gitBlock,
-      ...this.worktreeBlock(s, t),
-      this.section("Usage · OTel", t, snap.usage?.error ? div().text_size(10.5).text_color(t.blocked).child(snap.usage.error) : null),
-      ...(snap.usage?.error ? [] : [this.usageBlock(f.usage, t, { label: "This slot", empty: "No OTel usage attributed to this slot yet." })]),
-      ...(previews ? [this.section("Previews", t), previews] : []),
-      this.section(`Agents in this slot · ${agents.length}`, t), agentList,
-      ...(convs.length ? [this.section(`Conversations · ${convs.length}`, t), convList] : []),
-      this.section("Verification pipeline", t, pipeHead), pipeline,
-      ...(warnings.length ? [this.section("Readiness", t), v_flex().px(14).gap(4).children(warnings.map((w) =>
-        div().text_size(11).text_color(t.blocked).child(`⚠ ${w}`)))] : []),
-      this.section(`Runs · slot ${s.id}`, t), this.runList(repo, runs, t, false),
+      ...this.arrange("slot", {
+        pipeline: [this.section("Verification pipeline", t, pipeHead), pipeline],
+        usage: [this.section("Usage · OTel", t, snap.usage?.error ? div().text_size(10.5).text_color(t.blocked).child(snap.usage.error) : null),
+          ...(snap.usage?.error ? [] : [this.usageBlock(f.usage, t, { label: "This slot", empty: "No OTel usage attributed to this slot yet." })])],
+        readiness: warnings.length ? [this.section("Readiness", t), v_flex().px(14).gap(4).children(warnings.map((w) =>
+          div().text_size(11).text_color(t.blocked).child(`⚠ ${w}`)))] : [],
+        git: [this.section("Git & PR", t), gitBlock],
+        hints: hs.length ? [this.section("Next steps", t), hintBlock] : [],
+        worktree: this.worktreeBlock(s, t),
+        previews: previews ? [this.section("Previews", t), previews] : [],
+        agents: [this.section(`Agents in this slot · ${agents.length}`, t), agentList],
+        convs: convs.length ? [this.section(`Conversations · ${convs.length}`, t), convList] : [],
+        runs: [this.section(`Runs · slot ${s.id}`, t), this.runList(repo, runs, t, false)],
+      }, t),
     ];
   }
 
@@ -1480,7 +1599,7 @@ export default class Har extends View {
     const space = H.spaceIndex().all.find((s) => s.active);
     return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.5).text_color(t.muted)
       .child(item("har", repo ? `${H.base(repo)} · ${snap?.profile ?? "…"}` : "no harness", t.accent))
-      .child(item("layers", `${active.length}/${slots.length} slots`))
+      .child(item("layers", `${active.length} slot${active.length === 1 ? "" : "s"}`))
       .child(item("terminal", `${working} working`, working ? t.working : undefined))
       .when(blocked > 0, (e) => e.child(item("terminal", `${blocked} need you`, t.blocked)))
       .when(failing > 0, (e) => e.child(item("fail", `${failing} failing verify`, t.ansi1)))
@@ -1495,9 +1614,7 @@ export default class Har extends View {
       .child(div().id("st-mc").cursor_pointer().text_color(t.dim).hover((s) => s.text_color(t.foreground))
         .on_click(() => repo && H.openMissionControl(repo, H.currentSlot())).child("Mission Control ↗"))
       .child(div().id("st-palette").cursor_pointer().text_color(t.dim).hover((s) => s.text_color(t.foreground))
-        .tooltip("Every Herdr and HAR command").on_click(() => run("app.palette")).child(paletteHint()))
-      .child(div().id("st-panel").cursor_pointer().tooltip("Show / hide the HAR panel (har.toggle-panel)")
-        .on_click(() => run("layout.toggle", { id: "har-panel" })).child(this.icon("panel-right", t.dim, 14)));
+        .tooltip("Every Herdr and HAR command").on_click(() => run("app.palette")).child(paletteHint()));
   }
 }
 

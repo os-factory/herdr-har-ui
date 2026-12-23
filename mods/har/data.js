@@ -27,9 +27,11 @@ export const tilde = (p) => (p && p.startsWith(home()) ? "~" + p.slice(home().le
 // ---- shared selection -------------------------------------------------------
 export function repos(seed) {
   const list = shared(KEY.repos);
-  if (Array.isArray(list) && list.length) return list;
+  if (Array.isArray(list)) return list;   // an emptied list stays empty: removed projects don't come back
   return (seed ?? []).map((r) => r.replace(/^~(?=\/)/, home()));
 }
+/** True once the project list has been stored, even as empty. */
+export const reposStored = () => Array.isArray(shared(KEY.repos));
 export const setRepos = (list) => setShared(KEY.repos, list);
 export function currentRepo(seed) {
   const all = repos(seed), r = shared(KEY.repo);
@@ -64,12 +66,68 @@ export function slotHaystack(snap, slot) {
 /** The coding agent new slots start (a knownAgents key: "claude", "codex", ...). */
 export const agentChoice = () => shared("har.agent") ?? "claude";
 export const setAgentChoice = (k) => setShared("har.agent", k);
+/** Takes a project off the sidebar list. Its folder, slots and worktrees are left alone; search re-adds it. */
 export function removeRepo(r) {
   const list = repos().filter((x) => x !== r);
   setRepos(list);
   if (shared(KEY.repo) === r) selectRepo(list[0] ?? null);
 }
+/** The project a remove confirmation is open for: the confirm dialog can only run an argument-less "har.remove-repo". */
+export const pendingRemoval = () => shared("har.removing") ?? null;
+export const setPendingRemoval = (r) => setShared("har.removing", r);
 export const tick = () => shared(KEY.tick) ?? 0;
+
+// ---- next slot ----------------------------------------------------------------
+// `har env status` shows a slot as active only once its launch is done, which takes minutes. Until then a launch
+// started here holds its slot, so a second + takes the next one. A launch that failed lets go after LAUNCH_HOLD.
+const LAUNCH_HOLD = 10 * 60 * 1000;
+const launching = () => shared("har.launching") ?? {};
+export function holdSlot(repo, id) {
+  setShared("har.launching", { ...launching(), [repo]: { ...launching()[repo], [id]: Date.now() } });
+  setShared("har.lastSlot", { ...(shared("har.lastSlot") ?? {}), [repo]: { id, at: Date.now() } });
+}
+function releaseHolds(repo, slots) {
+  const held = launching()[repo];
+  if (!held) return;
+  const left = Object.fromEntries(Object.entries(held).filter(([id, at]) => Date.now() - at < LAUNCH_HOLD && !slots.some((s) => s.active && String(s.id) === id)));
+  if (Object.keys(left).length !== Object.keys(held).length) setShared("har.launching", { ...launching(), [repo]: left });
+}
+/** The slot launched last: from this panel (remembered after it is freed) or, when newer, from anywhere else. */
+function lastLaunched(repo, slots) {
+  const own = (shared("har.lastSlot") ?? {})[repo];
+  return slots.filter((s) => s.active && s.since).map((s) => ({ id: s.id, at: Date.parse(s.since) }))
+    .reduce((a, b) => (b.at > a.at ? b : a), own ?? { id: 0, at: 0 }).id;
+}
+/** The slot a new discussion takes: the first one after the slot launched last, back to the lowest after the highest,
+ *  that is free, not being launched, and whose ports nothing holds. */
+export function nextSlot(repo, snap = snapshot(repo)) {
+  const held = launching()[repo] ?? {};
+  const slots = snap?.slots ?? [], last = lastLaunched(repo, slots);
+  return [...slots.filter((s) => s.id > last), ...slots.filter((s) => s.id <= last)].find((s) => !s.active && !s.portsTaken && !(Date.now() - (held[s.id] ?? 0) < LAUNCH_HOLD)) ?? null;
+}
+
+/** Every local TCP port something listens on; empty when lsof is missing. */
+async function listeningPorts() {
+  const r = await exec("sh", ["-c", 'PATH="$PATH:/usr/sbin:/sbin"; lsof -nP -iTCP -sTCP:LISTEN -Fn'], { timeout: 10000 }).catch(() => null);
+  return new Set([...(r?.stdout ?? "").matchAll(/^n.*:(\d+)$/gm)].map((m) => Number(m[1])));
+}
+/** Marks the free slots whose port lanes (harness.env: base + id * step) are partly held by another program. */
+function markTakenPorts(slots, harnessEnv, ports) {
+  const num = (k) => { const m = new RegExp(`^(?:export )?${k}=["']?(\\d+)`, "m").exec(harnessEnv ?? ""); return m ? Number(m[1]) : null; };
+  const step = num("HARNESS_PORT_STEP") ?? 10;
+  const bases = [num("HARNESS_FE_BASE_PORT"), num("HARNESS_API_BASE_PORT")].filter((b) => b != null);
+  const taken = (id) => bases.some((b) => Array.from({ length: step }, (_, i) => b + id * step + i).some((p) => ports.has(p)));
+  return slots.map((s) => (s.active ? s : { ...s, portsTaken: taken(s.id) }));
+}
+/** nextSlot() from a fresh status: the stored snapshot of a project you aren't looking at can be 30 s old. */
+export async function readNextSlot(repo) {
+  const [status, harnessEnv, ports] = await Promise.all([
+    har(["env", "status", "--json", "--repo", repo], { cwd: repo }),
+    readTextFile(`${repo}/.har/harness.env`).catch(() => null),
+    listeningPorts(),
+  ]);
+  return nextSlot(repo, { slots: markTakenPorts((JSON.parse(status.stdout).slots ?? []).map(trimSlot), harnessEnv, ports) });
+}
 
 // ---- fetching -----------------------------------------------------------------
 function trimRun(r) {
@@ -89,7 +147,7 @@ function trimSlot(s) {
     baseCommit: s.baseCommit ? s.baseCommit.slice(0, 7) : null, since: s.sessionCreatedAt ?? null,
     dirty: s.dirty ?? null, ahead: s.ahead ?? null, behind: s.behind ?? null, stale: s.stale ?? false,
     usage: s.harnessUsage ?? null, mode: s.mode ?? null,
-    blockers: (s.readiness?.blockers ?? []).filter((b) => b.code !== "slot_occupied").map((b) => b.message),
+    blockers: (s.readiness?.blockers ?? []).filter((b) => b.code !== "slot_occupied" && b.code !== "slot_dirty").map((b) => b.message),
     warnings: s.readiness?.warnings ?? [],
   };
 }
@@ -370,11 +428,16 @@ async function pullRequests(repo) {
 }
 
 // OTel usage lives in Mission Control (it ingests the agents' OTel exports and attributes them to slots).
+/** GET from Mission Control. curl, because herdr's fetch has no time limit and a lost answer would never end. */
+async function mcGet(path) {
+  const r = await exec("curl", ["-sS", "--noproxy", "*", "--max-time", "5", `${MC_URL}${path}`], { timeout: 8000 });
+  if (r.code !== 0) throw new Error(r.stderr || `Mission Control: curl exited ${r.code}`);
+  return JSON.parse(r.stdout);
+}
 let mcRepos = { at: 0, list: [] };
 async function mcRepoId(repo) {
   if (Date.now() - mcRepos.at > 60000) {
-    const r = await fetch(`${MC_URL}/api/repos`);
-    const body = await r.json();
+    const body = await mcGet("/api/repos");
     mcRepos = { at: Date.now(), list: Array.isArray(body) ? body : body.repos ?? [] };
   }
   return mcRepos.list.find((x) => x.path === repo || x.harnessRoot === repo)?.id ?? null;
@@ -395,7 +458,7 @@ async function usage(repo) {
   try {
     const id = await mcRepoId(repo);
     if (!id) return { error: "not in Mission Control" };
-    const body = await (await fetch(`${MC_URL}/api/repos/${id}/usage`)).json();
+    const body = await mcGet(`/api/repos/${id}/usage`);
     const rows = (body.usage ?? []).map((u) => ({
       slot: u.agentId ?? null, workDir: u.workDir ?? null, work: u.workUnitId ?? null, attempt: u.attemptId ?? null, tool: u.agentTool,
       costUsd: u.costUsd, tokensTotal: u.tokensTotal, tokensInput: u.tokensInput, tokensOutput: u.tokensOutput,
@@ -414,18 +477,20 @@ async function lines(repo) {
 export async function load(repo) {
   const out = { at: Date.now(), error: null, slots: [], runs: [], stages: [], profile: null, remote: null,
     git: {}, workUnits: [], prs: null, usage: { error: "loading" }, lines: [] };
-  const [status, runs, stagesText, prs, use, lns] = await Promise.all([
+  const [status, runs, stagesText, prs, use, lns, harnessEnv, ports] = await Promise.all([
     har(["env", "status", "--json", "--repo", repo], { cwd: repo }),
     har(["env", "runs", "list", "--json", "--limit", "80", "--repo", repo], { cwd: repo }),
     readTextFile(`${repo}/.har/stages.json`).catch(() => null),
     pullRequests(repo).catch(() => null),
     usage(repo),
     lines(repo),
+    readTextFile(`${repo}/.har/harness.env`).catch(() => null),
+    listeningPorts(),
   ]);
   out.prs = prs; out.usage = use; out.lines = Array.isArray(lns) ? lns : [];
   try {
     const d = JSON.parse(status.stdout);
-    out.slots = (d.slots ?? []).map(trimSlot);
+    out.slots = markTakenPorts((d.slots ?? []).map(trimSlot), harnessEnv, ports);
     out.profile = d.profile ?? null; out.remote = d.gitRemote ?? null;
   } catch { out.error = (status.stderr || status.stdout || "har env status failed").trim().split("\n").slice(-3).join("\n"); }
   try { out.runs = (JSON.parse(runs.stdout).runs ?? []).map(trimRun); } catch { /* runs are optional */ }
@@ -443,6 +508,7 @@ export function store(repo, data) {
   const all = { ...(shared(KEY.snap) ?? {}) };
   all[repo] = data;
   setShared(KEY.snap, all);
+  releaseHolds(repo, data.slots ?? []);
 }
 
 // ---- herdr <-> HAR joins ------------------------------------------------------
@@ -592,6 +658,9 @@ export async function hasBrowser() {
 }
 export const browserInstalled = () => browserOk;
 
+/** Opens a URL in the default system browser, whatever Settings → Links says. */
+export const openSystemUrl = (url) => systemOpen(url);
+
 /** Opens a URL in the herdr browser (Settings → Links), else the system browser. */
 export async function openUrl(url) {
   if (setting("links") !== "system" && (await hasBrowser())) {
@@ -642,8 +711,7 @@ export async function applySpacing() {
 /** Finds this harness in Mission Control and opens the slot page (or MC's home). */
 export async function openMissionControl(repo, slotId) {
   try {
-    const r = await fetch(`${MC_URL}/api/repos`);
-    const body = await r.json();
+    const body = await mcGet("/api/repos");
     const list = Array.isArray(body) ? body : body.repos ?? body.repositories ?? [];
     const hit = list.find((x) => x.path === repo || x.harnessRoot === repo || x.repoPath === repo);
     if (hit) return openUrl(`${MC_URL}/repos/${hit.id}${slotId != null ? `/slots/${slotId}` : ""}`);

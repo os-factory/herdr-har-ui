@@ -47,6 +47,7 @@ This guide covers every part of the HAR layout for herdr: what each panel shows,
 - **5/5:** active slots out of total slots.
 - **💬:** [chat in the project without a slot](#chatting-without-a-slot).
 - **+:** [starts a new discussion](#starting-a-new-discussion) in this project.
+- **×** (on hover): removes the project from the sidebar, after you confirm. Its folder, slots and worktrees are left alone. To add it back, search for it and click it under **OTHER HARNESSES ON THIS MACHINE**, or use **+** in the header. A removed project stays removed after a restart, even if it's the last one.
 
 Clicking the row selects the project, and the right panel shows its overview.
 
@@ -81,7 +82,7 @@ Under a project's slots, **CONVERSATIONS** lists the Claude Code and Codex conve
 
 Hover a row for the full work unit, PR, branch and its freeing verdict. Click a row to select the slot, and to switch to its herdr space if one is open.
 
-Free slots fold into one line, `3 free · #3 #4 #5`. Clicking it launches the first one with your agent.
+Under the slots, one line names the next available slot, `new slot · #5`. Clicking it starts a new discussion in that slot.
 
 ### Detailed cards
 
@@ -96,7 +97,7 @@ The header button (list / cards icon) switches to detailed cards. Each card show
 
 ### Open spaces
 
-At the top of the tree, **OPEN SPACES** lists every herdr space: its agent status, its name, which project and slot it belongs to (`sentry #1`, `har-project chat`, or *not HAR*) and its tab count. The shown space is highlighted; click one to go there. Hover one for a **×** that closes it (herdr asks first, since its terminals end). Right-click one for herdr's own space menu: **Rename**, **New / Open / Remove worktree** and **Close**. Click the heading to collapse or expand the list; it stays that way.
+At the top of the tree, **OPEN SPACES** lists every herdr space: its agent status, its name, which project and slot it belongs to (`sentry #1`, `har-project chat`, or *not HAR*) and its tab count. The shown space is highlighted. Clicking one does the same as clicking its owner in the tree below: a slot's space selects that slot (Mission Control shows it) and focuses its agent, a project's chat space selects the project, and a space HAR doesn't own just opens. Hover one for a **×** that closes it (herdr asks first, since its terminals end). Right-click one for herdr's own space menu: **Rename**, **New / Open / Remove worktree** and **Close**. Click the heading to collapse or expand the list; it stays that way.
 
 A slot's space is the one named after it (`har-project#2`, `har-project#2 · telemetry-depth`), else the one with a terminal in the slot's worktree, else the one made in that worktree. A project's `· chat` space never counts as a slot's, even for a slot that runs in the project folder itself (`--no-worktree`).
 
@@ -122,9 +123,11 @@ The **+** on a project row (or **New discussion** in the overview, or `har.new`)
 
 - **Work unit id** and **title** (optional) are passed to `har env launch --work-id … --work-title …`. The work unit names the herdr space (`har-project#3 · FE-2071`) and is what Mission Control and the portal attribute cost to. It can only be set at launch: HAR has no command yet to bind a work unit to a slot that's already running.
 - **First message** (optional) is handed to the agent as its first prompt (`claude "…"`, `codex "…"`).
-- The first free slot is selected; any slot can be picked instead, including one to free. **Enter** starts.
+- The next available slot is selected: the first one after the slot launched last, starting again from 1 after the highest, that is free, isn't already being launched, and whose ports nothing else holds. A slot in use can be picked instead, to free it. **Enter** starts.
 
-Set **Settings → New discussion → Quick** to skip the dialog and launch the first free slot straight away.
+Set **Settings → New discussion → Quick** to skip the dialog and launch that slot straight away.
+
+The harness sets how many slots there can be (`agentSlots.max` in `.har/stages.json`). Set it well above what you run at once; each free slot adds about 50 ms to a status read.
 
 The **+** on a project row, or the key command `har.new`:
 
@@ -235,6 +238,13 @@ Shown when a slot is selected. Press **×** or use `har.overview` to go back.
   - **Logs:** only shown when the harness defines a `logs` stage.
   - **Mission Control:** opens this slot's page in Mission Control.
   - **Complete… / Teardown…:** ask before running.
+
+The sections, top to bottom:
+
+- **Verification pipeline:** each stage with ✓ / ✗ / skipped / running, a duration bar and its time. "full only" marks stages a quick verify skips. **show** jumps to the verify tab.
+- **Usage · OTel:** this slot's cost, tokens and models.
+- **Readiness:** warnings from `har env status`, such as untracked paths that won't be in the worktree.
+- **Git & PR:** PR (click to open), ahead/behind, unpushed, clean/uncommitted, merged into base, PR title, last commit, remote branches, and the [freeing verdict](#freeing-a-slot) with its reasons.
 - **Next steps:** hints worked out from the slot's state, each with a button where there's something to click:
   - an agent waiting for you → **Go to agent**;
   - PR merged, or nothing committed for days → **Free…** (teardown, branch kept);
@@ -244,7 +254,6 @@ Shown when a slot is selected. Press **×** or use `har.overview` to go back.
   - not verified with `--full` since the last change → **Verify --full**;
   - behind the base branch → a reminder to rebase;
   - harness bypass reported by `har`.
-- **Git & PR:** PR (click to open), ahead/behind, unpushed, clean/uncommitted, merged into base, PR title, last commit, remote branches, and the [freeing verdict](#freeing-a-slot) with its reasons.
 - **Worktree:** whether the worktree is **clean** or **dirty** (and how many files), its branch, how far ahead/behind it is against the base branch and against its upstream (or *not pushed*). Then:
   - buttons: **Stage all** (`git add -A`), **Unstage all** (`git reset`), **Commit…** (a message; it commits what's staged, or everything when nothing is, with a box to stage everything first) and **Branch…** (a new branch from HEAD);
   - the changed files, with their status (M, A, D, R, U for untracked, conflict), a dot for staged (filled) or partly staged, and line counts. Click one to page its diff in a tab of the slot's space. Hover one for:
@@ -256,11 +265,8 @@ Shown when a slot is selected. Press **×** or use `har.overview` to go back.
   New branches are created, not checked out: the slot stays on its own branch, which HAR tracks. Commits run the repo's hooks, HAR's commit gate included; if one refuses, the dialog shows why.
 
   It's read with `git` in the worktree every 5 seconds while the slot is shown. The lane layout is [herdr-git-graph](https://github.com/rabeeh-ta/herdr-git-graph)'s (MIT, Rabeeh T A).
-- **Usage · OTel:** this slot's cost, tokens and models.
 - **Previews:** the slot's preview URLs. Click to open.
 - **Agents in this slot:** herdr agents whose terminal is in the worktree. Click to focus one.
-- **Verification pipeline:** each stage with ✓ / ✗ / skipped / running, a duration bar and its time. "full only" marks stages a quick verify skips. **show** jumps to the verify tab.
-- **Readiness:** warnings from `har env status`, such as untracked paths that won't be in the worktree.
 - **Runs:** the slot's last 6 runs. Click one to open `har env runs get <id>` in a tab.
 
 
@@ -304,7 +310,7 @@ Limits: a conversation started less than 15 s before the loss may not be recorde
 
 The selected project and its profile, slots in use, agents working, agents needing you, failing verifies, stale slots, the project's OTel cost and tokens, when the data was last refreshed, and a Mission Control link. Like herdr's own status bar, it also shows the shown space's branch, its machine when it isn't this computer, and the command palette key (**Ctrl+Shift+P commands**; click it to open the palette).
 
-The panel icon at the far right hides or shows the right panel (also `har.toggle-panel`). Clicking a slot in the tree shows the panel again. herdr remembers whether it's shown across restarts.
+The right panel holds three views, picked with the buttons at the right of the tab row: **Mission Control** (the HAR panel described above), **Files** and **Changes** (herdr's). Clicking the active one hides the panel; herdr remembers the choice per space. `har.toggle-panel` hides or shows the HAR panel from the keyboard or palette. Clicking a slot in the tree shows the panel again. herdr remembers whether it's shown across restarts.
 
 ## Settings
 
@@ -314,9 +320,9 @@ Open them with the gear in the tree header (**HAR settings**), or `har.settings`
 |---|---|
 | Slot view | **Compact** (one line per slot) or **Detailed** (cards) |
 | Agent CLI | Any installed agent herdr knows, e.g. `claude`, `codex`. Used by new discussions, Launch and Start agent, and shown next to "HAR" in the header. |
-| Free slots | Show or hide free slots under each project |
+| Next slot | Show or hide the next available slot under each project |
 | Spacing | **None** (the default: terminals and panels edge to edge, separated by 1px lines), **Compact** (4px gaps, small corners) or **Comfortable** (8px gaps, rounded corners). Changing it rewrites the spacing values in `~/.config/herdr-app/layouts/har.json`, and herdr applies it immediately. |
-| New discussion | **Ask** (default): the dialog with work unit, title and first message. **Quick**: launch the first free slot right away. |
+| New discussion | **Ask** (default): the dialog with work unit, title and first message. **Quick**: launch the next available slot right away. |
 | Slot click | **Resume** (default): clicking a slot with no agent running resumes its most recent conversation. **Select**: clicking only selects it. |
 | After a restart | **Ask** (default): offer to resume the conversations whose terminal a reboot or a herdr-core crash turned back into a shell. **Auto**: resume them right away. **Off**: leave the shells. See [After a restart](#after-a-restart). |
 | Names | **On** (default): herdr spaces are renamed `har-project#2 · work-unit` and their unnamed tabs `#2 · work-unit`. A space you named yourself is left alone. |
@@ -450,7 +456,8 @@ It prints `har=`, `node=`, `gh=`, `how=` (which step found them) and a `tried=` 
 `layouts/har.json` is a normal herdr layout:
 
 - `har-tree`: the sidebar (`"view": "tree"`). Its `props.repos` can list the first projects to show, e.g. `["~/code/app", "~/code/app/web"]`. Leave it empty to start from `~/.har/repos.json`. Once you edit the list in the panel, the saved list wins.
-- `har-panel`: the right panel (`"view": "detail"`). Change `size.px` to resize it, or delete the block to hide it.
+- `panel`: the right panel. Its stack `panel-body` holds `har-panel` (`"view": "detail"`), `files` and `changes`; `active` is the one shown first. Change `size.px` to resize it, or set `"hidden": true` to start with it closed.
+- `tabs`: the tab row (`mods/har-tabs`, a copy of herdr's `tabs` mod whose panel buttons match the stack above).
 - `status`: the status bar (`"view": "status"`).
 
 The same mod also has a `free` view (the slot chooser dialog) and a `settings` view (the settings dialog), which open as overlays.
